@@ -9,6 +9,7 @@ from homebrew_harness.security.safe_files import SafeFile
 from homebrew_harness.runs.spec import RunSpec
 from .protocol import request_key, fingerprint
 from .work_sources import WorkSources
+from .work_workspaces import REPAIR_ROOT
 
 
 def validate_action(value):
@@ -159,6 +160,10 @@ def perform(runtime, identity, action, revision, request_id):
             ],
             run_id=None,
             run_workspace=str(workspace),
+            isolated_workspace=bool(
+                current.get("isolated_workspace")
+                or runtime.spec.workspace_mode == "isolated"
+            ),
             run_spec=spec.data(),
             baseline={
                 "files": snapshot(workspace, **spec.snapshot_limits),
@@ -220,17 +225,17 @@ def prepare_source(runtime, identity, action, revision, key, digest, saved, sour
         if saved
         else sources.preserve(identity, action["source_ref"], "selected-" + key)
     )
-    directory = (
-        runtime.store.root
-        / ".harness/delivery/repairs"
-        / identity
-        / "continuations"
-        / key
-    )
-    directory.mkdir(parents=True, exist_ok=True)
+    control = runtime.store.root
+    relative = REPAIR_ROOT / identity / "continuations" / key
+    directory = control / relative
     workspace = directory / "workspace"
-    workspace.mkdir(exist_ok=True)
+    marker = relative / "workspace" / ".git"
+    # Open each ancestor without following symlinks, including a replayed workspace.
+    with SafeFile(control, str(marker), create_parents=True):
+        pass
     repo = directory / "repo.git"
+    if repo.is_symlink():
+        raise ValueError("Continuation Git directory must not be a symlink.")
     prepared = {
         "id": key,
         "payload": digest,
@@ -306,7 +311,11 @@ def prepare_source(runtime, identity, action, revision, key, digest, saved, sour
         )
         git.run(["--git-dir=" + str(repo), "config", "core.bare", "false"])
         git.run(["--git-dir=" + str(repo), "config", "core.worktree", str(workspace)])
-        (workspace / ".git").write_text("gitdir: " + str(repo) + "\n")
+        with SafeFile(control, str(marker)) as entry:
+            raw, version, _ = entry.snapshot()
+            pointer = ("gitdir: " + str(repo) + "\n").encode()
+            if raw != pointer:
+                entry.publish(pointer, version, 0o644)
         git.run(["--git-dir=" + str(repo), "read-tree", origin])
         identity_env = {
             "GIT_AUTHOR_NAME": git.values["author_name"],

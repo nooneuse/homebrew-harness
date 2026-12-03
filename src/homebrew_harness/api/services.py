@@ -87,15 +87,22 @@ class ServiceHandle(ServiceControls, Handle):
         if method == "snapshot":
             return self.snapshot().data()
         if method in {"work_get", "requests"}:
-            from .core import Harness
+            from pathlib import Path
+
             from homebrew_harness.services.runtime import saved_config
+            from homebrew_harness.services.work_workspaces import is_owned_workspace
+            from .core import Harness
 
             meta = self.store.get(self.id)
+            workspace = Path(meta["spec"]["workspace"])
+
+            def run_workspace(work):
+                selected = Path(work.get("run_workspace") or workspace)
+                if selected != workspace and not is_owned_workspace(self.store.root, selected):
+                    raise ValueError("Run workspace is outside its owner or is missing.")
+                return selected
+
             if method == "requests":
-                from pathlib import Path
-
-                from homebrew_harness.services.work_workspaces import is_owned_workspace
-
                 work_id = (payload or {}).get("work_id")
                 if work_id is not None:
                     works = [self.store.work(work_id, self.id)]
@@ -112,16 +119,10 @@ class ServiceHandle(ServiceControls, Handle):
                 ]
                 if not works:
                     return []
-                workspace = Path(meta["spec"]["workspace"])
                 config = saved_config(meta["config"])
                 requests = []
                 for work in works:
-                    run_workspace = Path(work.get("run_workspace") or workspace)
-                    if run_workspace != workspace and not is_owned_workspace(
-                        self.store.root, run_workspace
-                    ):
-                        raise ValueError("Run workspace is outside its owner or is missing.")
-                    with Harness(workdir=run_workspace, config=config) as observer:
+                    with Harness(workdir=run_workspace(work), config=config) as observer:
                         requests.extend(
                             r.data()
                             for r in observer.requests.list(
@@ -132,11 +133,14 @@ class ServiceHandle(ServiceControls, Handle):
             work = self.store.work(payload["id"], self.id)
             if not work["run_id"]:
                 return work
+            summary = self.store.summary(work)
+            if work.get("run_workspace") in work.get("retired_workspaces", ()):
+                return summary
             with Harness(
-                workdir=meta["spec"]["workspace"], config=saved_config(meta["config"])
+                workdir=run_workspace(work), config=saved_config(meta["config"])
             ) as observer:
                 return {
-                    **self.store.summary(work),
+                    **summary,
                     "execution": observer.runs.get(work["run_id"]).snapshot().data(),
                 }
         raise SDKError(

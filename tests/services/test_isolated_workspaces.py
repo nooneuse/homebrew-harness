@@ -69,8 +69,9 @@ class WorkspaceTests(unittest.TestCase):
     wait_operation = operations_fixture.OperationTests.wait_operation
 
     def start(self, host, **options):
-        service = host.services.start(self.spec(workspace_mode="isolated", **options))
-        self.addCleanup(lambda: (service.close(), service.wait_closed(15)))
+        run_defaults = {"heartbeat_timeout": 60, "total_seconds": 180, **options.pop("run_defaults", {})}
+        service = host.services.start(self.spec(workspace_mode="isolated", run_defaults=run_defaults, **options))
+        self.addCleanup(lambda: (service.close(), self.assertTrue(service.wait_closed(45))))
         return service
 
     def pending_attention(self, work):
@@ -83,7 +84,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def wait_for_work(self, work, check=None):
         try:
-            return eventually(check or (lambda: work.snapshot().state == "review"), 40)
+            return eventually(check or (lambda: work.snapshot().state == "review"), 75)
         except AssertionError:
             self.fail(work.snapshot().data())
 
@@ -117,8 +118,9 @@ class WorkspaceTests(unittest.TestCase):
     def assert_queued_after_tick(self, service, work):
         # Give admission a complete turn while the test still holds every
         # occupied slot; a snapshot immediately after submit would not suffice.
-        with service.runtime.lock:
-            service.runtime.tick()
+        runtime = service.runtime
+        with runtime.tick_lock, runtime.lock:
+            runtime._tick()
             queued = service.store.work(work.id)
         self.assertEqual(queued["state"], "approved")
         self.assertIsNone(queued["run_id"])
@@ -127,7 +129,9 @@ class WorkspaceTests(unittest.TestCase):
         host, _ = self.host([
             tool("request_attention", ATTENTION), reply("First completed"), reply("Second completed"),
         ])
-        service = host.services.start(self.spec(run_defaults={"total_seconds": 150, "episode_model_calls": 5}))
+        service = host.services.start(self.spec(run_defaults={
+            "total_seconds": 150, "episode_model_calls": 5, "heartbeat_timeout": 30,
+        }))
         self.addCleanup(lambda: (service.close(), service.wait_closed(15)))
         first = service.work.submit("Ask before continuing in the shared workspace")
         request = self.pending_attention(first)
@@ -201,6 +205,218 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(failure["type"], "ValueError")
             self.assertEqual(failure["details"]["phase"], "work_tick")
             first.cancel()
+
+    def test_native_start_failure_without_run_db_frees_slot(self):
+        from homebrew_harness.api.runs import Runs
+
+        host, _ = self.host([reply("The next Work completed")])
+        service = self.start(host)
+        start = Runs.start
+        failed_workspaces = []
+
+        def fail_before_db(runs, spec, **options):
+            if spec.prompt == "Cannot start the Run":
+                self.assertFalse(runs.core.store.backend().exists())
+                failed_workspaces.append(runs.core.workdir)
+                raise RuntimeError("Native start failed before database creation")
+            return start(runs, spec, **options)
+
+        with patch.object(Runs, "start", autospec=True, side_effect=fail_before_db):
+            failed = service.work.submit("Cannot start the Run")
+            self.wait_for_work(failed, lambda: failed.snapshot().state == "failed")
+            following = service.work.submit("Can start")
+            self.wait_for_work(following)
+        row = service.store.work(failed.id)
+        self.assertEqual(failed_workspaces, [Path(row["run_workspace"])])
+        self.assertIsNone(row["run_id"])
+        self.assertEqual(row["error"], "RuntimeError")
+        self.assertEqual(row["error_info"]["details"]["phase"], "run_start")
+
+    def test_controls_can_cancel_or_stop_during_isolated_preparation(self):
+        from homebrew_harness.api.runs import Runs
+
+        host, _ = self.host([])
+        service = self.start(host)
+        gates = {text: Gate(text, 30) for text in ("Cancel this checkout", "Stop during checkout")}
+
+        def prepare(runtime, work):
+            gates[work["prompt"]].hold()
+            return prepare_work_workspace(runtime, work)
+
+        with patch("homebrew_harness.services.runtime.prepare_work_workspace", side_effect=prepare), \
+                patch.object(Runs, "start", side_effect=AssertionError("Run started after admission closed")) as start:
+            try:
+                cancelled = service.work.submit("Cancel this checkout")
+                gate = gates["Cancel this checkout"]
+                self.assertTrue(gate.entered.wait(10))
+                cancelled.cancel()
+                self.assertFalse(gate.release.is_set())
+                gate.release.set()
+                self.wait_for_work(cancelled, lambda: cancelled.snapshot().state == "cancelled")
+
+                stopped = service.work.submit("Stop during checkout")
+                gate = gates["Stop during checkout"]
+                self.assertTrue(gate.entered.wait(10))
+                service.stop()
+                self.assertEqual(service.store.get(service.id)["state"], "stopping")
+                gate.release.set()
+                self.assertTrue(service.wait_closed(20))
+            finally:
+                for gate in gates.values():
+                    gate.release.set()
+            start.assert_not_called()
+        for work in (cancelled, stopped):
+            row = service.store.work(work.id)
+            self.assertIsNone(row["run_id"])
+            self.assertNotEqual(row["state"], "in_progress")
+
+    def test_authority_is_rechecked_after_isolated_preparation(self):
+        from homebrew_harness.api.runs import Runs
+
+        proposal = {"disposition": "accept", "category": "bug", "scope": "code",
+                    "reason": "Fixture defect", "plan": "Edit src/value.txt", "priority": 10}
+        host, _ = self.host([tool("service_propose", {"proposal": json.dumps(proposal)}), reply("Recorded")])
+        service = self.start(host, profile="repository_maintenance", maintenance={
+            "auto_categories": ["bug"], "report_seconds": 3600, "authority_seconds": 120,
+            "scopes": {"code": {"write_paths": ["src"], "tools": ["write_file"]}},
+        })
+        store = service.runtime.maintenance.store
+        valid = store.valid_authority
+        provisioned = threading.Event()
+
+        def prepare(runtime, work):
+            self.assertTrue(valid(work))
+            prepared = prepare_work_workspace(runtime, work)
+            provisioned.set()
+            return prepared
+
+        def authority(work):
+            if provisioned.is_set() and work.get("authority"):
+                work = {**work, "authority": {**work["authority"], "expires_at": time.time() - 1}}
+            return valid(work)
+
+        with patch.object(store, "valid_authority", side_effect=authority), \
+                patch("homebrew_harness.services.runtime.prepare_work_workspace", side_effect=prepare), \
+                patch.object(Runs, "start", side_effect=AssertionError("Expired authority launched a Run")) as start:
+            work = service.work.submit("Fix the scoped value")
+            self.wait_for_work(work, lambda: work.snapshot().state == "proposed" and provisioned.is_set())
+            start.assert_not_called()
+            row = service.store.work(work.id)
+            self.assertIsNone(row["run_id"])
+            self.assertEqual(row["error"], "authority_required")
+            self.assertTrue(any(request.kind == "work_authority" for request in work.requests()))
+
+    def test_native_running_status_keeps_slot_after_pause_intent(self):
+        host, model = self.host([])
+        service = self.start(host, run_defaults={
+            "total_seconds": 150, "request_seconds": 45, "heartbeat_timeout": 30,
+        })
+        running = Gate("first Run still executing", 45)
+        self.addCleanup(running.release.set)
+
+        def respond(_request):
+            running.hold()
+            return reply("First completed").model_dump(exclude_none=True)
+
+        model.responses.append(respond)
+        model.responses.append(reply("Second completed").model_dump(exclude_none=True))
+        first = service.work.submit("Hold the only execution slot")
+        self.assertTrue(running.entered.wait(60))
+        runtime = service.runtime
+        try:
+            # Model the gap between accepting pause and native acknowledgment.
+            with patch.object(runtime, "_pause_run"):
+                with runtime.tick_lock, runtime.lock:
+                    runtime.store.update_work(runtime.header, first.id, pause_requested=True)
+                    second = service.work.submit("Require the same slot")
+                    self.assertEqual(first.snapshot().state, "running")
+                    runtime._tick()
+                    self.assertIsNone(service.store.work(second.id)["run_id"])
+                    runtime.store.update_work(runtime.header, first.id, pause_requested=False)
+                running.release.set()
+                self.wait_for_work(first)
+                self.wait_for_work(second)
+        finally:
+            running.release.set()
+
+    def test_waiting_runs_beyond_old_live_limit_do_not_block_admission(self):
+        from homebrew_harness.api.runs import RunHandle
+        from homebrew_harness.runs.spec import RunSpec
+
+        count = 9
+        host, _ = self.host([reply("Queued Work completed")])
+        service = self.start(host, queue_limit=count + 1)
+        runtime = service.runtime
+        waiting = {}
+        supervise = RunHandle.supervise
+
+        def observe_only(handle):
+            if handle.id not in waiting.values():
+                return supervise(handle)
+
+        # Seed settled native waiting checkpoints without starting nine model
+        # workers; the coordinator still reads actual native state for each slot.
+        with patch.object(RunHandle, "supervise", autospec=True, side_effect=observe_only):
+            with runtime.tick_lock, runtime.lock:
+                for i in range(count):
+                    work = service.work.submit(f"Wait for variant {i}")
+                    row = prepare_work_workspace(runtime, service.store.work(work.id))
+                    child = runtime.child_for(row)
+                    native = child.run_store.create(RunSpec(**row["run_spec"]))
+                    db = child.store.backend()
+                    with db.write() as conn:
+                        db._put(conn, "runs", native["id"], {**native, "status": "waiting", "cleanup_complete": True})
+                    service.store.update_work(runtime.header, work.id, state="in_progress", run_id=native["id"])
+                    waiting[work.id] = native["id"]
+                final = service.work.submit("Complete without waiting")
+            self.wait_for_work(final)
+            self.assertEqual(final.result().text, "Queued Work completed")
+            self.assertEqual(len(service.store.active_works(service.id)), count)
+            self.assertTrue(all(service.work.get(work_id).snapshot().state == "waiting" for work_id in waiting))
+            service.close()
+            self.assertTrue(service.wait_closed(45))
+
+    def test_recovered_waiting_runs_honor_cancel_and_pause(self):
+        host, _ = self.host([tool("request_attention", ATTENTION), tool("request_attention", ATTENTION)])
+        service = self.launch_detached(host, self.spec(workspace_mode="isolated", run_defaults={
+            "total_seconds": 150, "request_seconds": 20, "heartbeat_timeout": 30,
+        }))
+        cancelled = service.work.submit("Wait before the lost launch receipt")
+        cancel_id = self.pending_attention(cancelled).ref.target.id
+        paused = service.work.submit("Wait before losing supervision")
+        pause_id = self.pending_attention(paused).ref.target.id
+
+        meta = service.store.get(service.id)
+        os.kill(meta["pid"], signal.SIGKILL)
+        eventually(lambda: not live(self.control), 15)
+        service.store.update_work(meta, cancelled.id, run_id=None, cancel_requested=True)
+        service.store.update_work(meta, paused.id, pause_requested=True)
+        resumed = self.launch_detached(host, identity=service.id)
+        cancelled, paused = resumed.work.get(cancelled.id), resumed.work.get(paused.id)
+        self.wait_for_work(cancelled, lambda: cancelled.snapshot().state == "cancelled")
+        self.wait_for_work(paused, lambda: paused.snapshot().state == "paused" and not paused.snapshot().execution_pending)
+        self.assertEqual(cancelled.snapshot().details["run_id"], cancel_id)
+        self.assertEqual(cancelled.snapshot().details["native_execution"]["state"], "cancelled")
+        self.assertEqual(paused.snapshot().details["run_id"], pause_id)
+
+    def test_drain_signals_other_runs_when_one_workspace_is_invalid(self):
+        host, _ = self.host([tool("request_attention", ATTENTION), tool("request_attention", ATTENTION)])
+        service = self.start(host, run_defaults={"total_seconds": 120})
+        first = service.work.submit("Wait in the first workspace")
+        self.pending_attention(first)
+        second = service.work.submit("Wait in the second workspace")
+        self.pending_attention(second)
+        first_root = str(location(service, first))
+        runtime = service.runtime
+        with runtime.lock:
+            service.store.update_work(runtime.header, first.id, run_workspace=str(self.base / "missing"))
+            try:
+                with self.assertRaisesRegex(ValueError, "outside its owner or is missing"):
+                    runtime._pause_active_runs()
+                self.assertEqual(service.store.work(first.id)["error_info"]["details"]["phase"], "run_drain")
+                self.assertTrue(service.store.work(second.id)["service_paused"])
+            finally:
+                service.store.update_work(runtime.header, first.id, run_workspace=first_root)
 
     def test_two_native_questions_keep_their_work_owners_live_and_offline(self):
         questions = ["Which value belongs to the first Work?", "Which value belongs to the second Work?"]
@@ -427,11 +643,11 @@ class WorkspaceTests(unittest.TestCase):
         service = self.start(host, run_defaults={"episode_model_calls": 5, "total_seconds": 90},
                              operations={"mode": "local", "backup_directory": str(folder), "candidate_retention_days": 1})
         expired = service.work.submit("First draft")
-        eventually(lambda: service.requests(expired.id), 20)
+        self.pending_attention(expired)
         expired.cancel()
-        eventually(lambda: expired.snapshot().state == "cancelled", 20)
+        self.wait_for_work(expired, lambda: expired.snapshot().state == "cancelled")
         active = service.work.submit("Keep second draft")
-        eventually(lambda: service.requests(active.id), 20)
+        self.pending_attention(active)
         self.wait_operation(service, service.quiesce())
         old_root, active_root = location(service, expired), location(service, active)
         for work in (active, expired):

@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from homebrew_harness.execution.execution_control import check
@@ -37,8 +38,9 @@ def _revision_path(control, work_id, workspace):
     return None
 
 
-def records(manager, section):
-    with manager.store.db.connection() as conn:
+def records(manager, section, *, connection=None):
+    context = manager.store.db.connection() if connection is None else nullcontext(connection)
+    with context as conn:
         return [
             json.loads(r[0])
             for r in conn.execute(
@@ -48,12 +50,17 @@ def records(manager, section):
         ]
 
 
-def roots(manager):
+def _workspace_label(control, root):
+    prefix = "isolated_" if root.is_relative_to(control / ISOLATED_ROOT) else "repair_"
+    return prefix + hashlib.sha256(str(root).encode()).hexdigest()[:16]
+
+
+def roots(manager, *, connection=None):
     values = {
         "control": manager.store.root,
         "workspace": Path(manager.runtime.spec.workspace),
     }
-    for work in records(manager, "work"):
+    for work in records(manager, "work", connection=connection):
         for location in _locations(work):
             path = Path(location)
             if path == values["workspace"]:
@@ -68,20 +75,27 @@ def roots(manager):
             if not is_owned_workspace(manager.store.root, path):
                 raise ValueError("Service execution location escapes its owner or is missing.")
             root = canonical_root(path)
-            prefix = "isolated_" if root.is_relative_to(manager.store.root / ISOLATED_ROOT) else "repair_"
-            values[prefix + hashlib.sha256(str(root).encode()).hexdigest()[:16]] = root
+            values[_workspace_label(manager.store.root, root)] = root
     return values
 
 
 def business_fingerprint(manager):
-    result = {}
-    for name, root in roots(manager).items():
-        from homebrew_harness.storage.durable_runtime import DurableStore
+    return fingerprint(_business_fingerprints(manager))
 
+
+def _business_fingerprints(manager, *, connection=None):
+    from homebrew_harness.storage.durable_runtime import DurableStore
+
+    result = {}
+    for name, root in roots(manager, connection=connection).items():
         db = DurableStore(root).backend()
         rows = []
         if db.exists():
-            with db.connection() as conn:
+            context = (
+                nullcontext(connection) if name == "control" and connection is not None
+                else db.connection()
+            )
+            with context as conn:
                 for section, key, raw in conn.execute(
                     "SELECT section,key,value FROM records ORDER BY section,key"
                 ):
@@ -108,8 +122,6 @@ def business_fingerprint(manager):
                             "method"
                         ) not in {"stop", "pause", "resume"}:
                             rows.append(["service_commands", key, raw])
-        if db.exists():
-            with db.connection() as conn:
                 for table in ("metadata", "inbox", "recipients"):
                     rows.append(
                         [
@@ -130,7 +142,7 @@ def business_fingerprint(manager):
                     ]
                 )
         result[name] = fingerprint(rows)
-    return fingerprint(result)
+    return result
 
 
 def refresh(manager):
@@ -267,9 +279,16 @@ def _workspace_quarantine(work_id, revision):
     return Path(".harness/service_operations/quarantine/workspaces") / work_id / revision
 
 
+def _discussion_pins(manager, *, connection=None):
+    return {
+        row["work_id"] for row in records(manager, "discussions", connection=connection)
+        if row.get("work_id") and row["state"] not in {"settled", "closed"}
+    }
+
+
 def workspace_plan(manager, pins):
     """Retire only recorded revision roots with no remaining live references."""
-    blocked = set(pins["work_ids"])
+    blocked = set(pins["work_ids"]) | _discussion_pins(manager)
     blocked.update(row["work_id"] for row in records(manager, "decisions")
                    if row.get("work_id") and row["state"] == "pending")
     blocked.update(row["work_id"] for row in records(manager, "actions")
@@ -316,7 +335,28 @@ def workspace_plan(manager, pins):
     return result
 
 
-def retire_workspace(manager, item):
+def _require_parked(manager, *, connection=None):
+    meta = (
+        manager.store.get(manager.runtime.id) if connection is None
+        else manager.store.guard(connection, manager.runtime.header)
+    )
+    if meta.get("operations_phase") != "parked" or meta["state"] in {"stopping", "stopped"}:
+        raise ValueError("Retention apply requires parked service writers.")
+    check(cancel_events=(manager.stop,))
+
+
+def _retirement_work(manager, item, connection):
+    work = manager.store.db._get(connection, "service_work", item["work_id"])
+    if (
+        not work or work["service_id"] != manager.runtime.id or work["state"] not in TERMINAL
+        or item["workspace"] not in _locations(work)
+        or work["id"] in _discussion_pins(manager, connection=connection)
+    ):
+        raise ValueError("Workspace retirement references changed.")
+    return work
+
+
+def retire_workspace(manager, item, *, row=None, completed=None):
     control = manager.store.root
     workspace = Path(item["workspace"])
     source = _revision_path(control, item["work_id"], workspace)
@@ -325,6 +365,7 @@ def retire_workspace(manager, item):
     target_ref = _workspace_quarantine(item["work_id"], source.name)
     target = control / target_ref
     with manager.runtime.lock:
+        _require_parked(manager)
         if os.path.lexists(source):
             if not is_isolated_workspace(control, workspace):
                 raise ValueError("Workspace retirement preview is stale.")
@@ -342,15 +383,32 @@ def retire_workspace(manager, item):
             ):
                 if os.path.lexists(target):
                     raise ValueError("Inspect existing Workspace retirement quarantine.")
-                # Publish intent before the rename. Roots only honor it after the
-                # workspace disappears, so a crash leaves either a live root or
-                # a recorded retirement with a resumable quarantine.
-                work = manager.store.work(item["work_id"], manager.runtime.id)
-                if work["state"] not in TERMINAL or str(workspace) not in _locations(work):
-                    raise ValueError("Workspace retirement references changed.")
-                retired = sorted(set(work.get("retired_workspaces", ())) | {str(workspace)})
-                manager.store.update_work(manager.runtime.header, work["id"],
-                                          expected_revision=work["revision"], retired_workspaces=retired)
+                # Commit intent and the two expected business states together.
+                # Roots honor retirement only after the workspace disappears.
+                with manager.store.db.write() as conn:
+                    _require_parked(manager, connection=conn)
+                    work = _retirement_work(manager, item, conn)
+                    retired = set(work.get("retired_workspaces", ()))
+                    if str(workspace) not in retired:
+                        work.update(retired_workspaces=sorted(retired | {str(workspace)}),
+                                    revision=work["revision"] + 1)
+                        manager.store.db._put(conn, "service_work", work["id"], work)
+                    if row is not None:
+                        business = _business_fingerprints(manager, connection=conn)
+                        saved = manager.store.db._get(conn, "service_operations", row["id"])
+                        saved.update(revision=saved["revision"] + 1, progress={
+                            "completed": completed,
+                            "business": fingerprint(business),
+                            "workspace_retirement": {
+                                "id": item["id"],
+                                "business": fingerprint({
+                                    name: value for name, value in business.items()
+                                    if name != _workspace_label(control, workspace)
+                                }),
+                            },
+                        })
+                        manager.put(conn, saved)
+                _require_parked(manager)
                 src.verify_binding()
                 dst.verify_binding()
                 info = os.stat(src.parts[-1], dir_fd=src.fds[-1], follow_symlinks=False)
@@ -359,9 +417,17 @@ def retire_workspace(manager, item):
                 os.rename(src.parts[-1], dst.parts[-1], src_dir_fd=src.fds[-1], dst_dir_fd=dst.fds[-1])
                 os.fsync(src.fds[-1])
                 os.fsync(dst.fds[-1])
-        if directory_version(manager, target, workspace=True) != item["version"]:
-            raise ValueError("Workspace retirement quarantine changed; inspect it before recovery.")
+        else:
+            with manager.store.db.connection() as conn:
+                work = _retirement_work(manager, item, conn)
+            if str(workspace) not in work.get("retired_workspaces", ()) or workspace.resolve() != workspace:
+                raise ValueError("Workspace retirement preview is stale.")
+            if not os.path.lexists(target):
+                return  # A previous attempt already removed the quarantine.
         with SafeFile(control, str(target_ref)) as dst:
+            if directory_version(manager, target, workspace=True) != item["version"]:
+                raise ValueError("Workspace retirement quarantine changed; inspect it before recovery.")
+            _require_parked(manager)
             dst.verify_binding()
             shutil.rmtree(dst.parts[-1], dir_fd=dst.fds[-1])
             os.fsync(dst.fds[-1])
@@ -446,6 +512,7 @@ def retire_candidate(manager, row, item):
             info = os.stat(src.parts[-1], dir_fd=src.fds[-1], follow_symlinks=False)
             if not stat.S_ISDIR(info.st_mode):
                 raise ValueError("Candidate directory binding changed.")
+            _require_parked(manager)
             os.rename(
                 src.parts[-1],
                 dst.parts[-1],
@@ -460,9 +527,10 @@ def retire_candidate(manager, row, item):
         if not shutil.rmtree.avoids_symlink_attacks:
             raise ValueError("Secure directory removal is unavailable.")
         with SafeFile(manager.store.root, target_ref) as dst:
+            _require_parked(manager)
             shutil.rmtree(dst.parts[-1], dir_fd=dst.fds[-1])
     with manager.store.db.write() as conn:
-        manager.store.guard(conn, manager.runtime.header)
+        _require_parked(manager, connection=conn)
         candidate = manager.store.db._get(conn, "service_changesets", item["record_id"])
         artifact = (
             candidate[item["field"]]
@@ -517,6 +585,7 @@ def preview(manager):
 def perform(manager, row):
     if row["kind"] == "retention_preview":
         return preview(manager)
+    _require_parked(manager)
     plan = manager.get(row["payload"]["id"])
     if plan["kind"] != "retention_preview" or plan["state"] != "completed":
         raise ValueError("Use a completed service retention preview.")
@@ -524,23 +593,35 @@ def perform(manager, row):
         "completed": {},
         "business": plan["result"]["business"],
     }
-    if progress["business"] != business_fingerprint(manager):
-        raise ValueError("Service retention preview is stale.")
+    result = progress["completed"]
+    workspaces = plan["result"].get("workspaces", [])
+    business = business_fingerprint(manager)
+    if progress["business"] != business:
+        intent = progress.get("workspace_retirement", {})
+        if intent.get("business") != business or not any(
+            item["id"] == intent.get("id") and not os.path.lexists(item["workspace"])
+            and "workspace:" + item["id"] not in result for item in workspaces
+        ):
+            raise ValueError("Service retention preview is stale.")
+    _require_parked(manager)
     refresh(manager)
     from homebrew_harness.storage.checkpoint_retirement import retire
     from homebrew_harness.storage.history_gc import apply
     from homebrew_harness.storage.incremental_gc import prune
 
-    result = progress["completed"]
-    workspaces = plan["result"].get("workspaces", [])
     retiring = {item["workspace"] for item in workspaces}
     for name, root in roots(manager).items():
         if name in result or str(root) in retiring:
             continue
         part = plan["result"]["plans"][name]
+        _require_parked(manager)
+        retired = retire(root, part["retirement"])
+        _require_parked(manager)
+        artifacts = apply(root, part["artifacts"])
+        _require_parked(manager)
         result[name] = {
-            "retirement": retire(root, part["retirement"]),
-            "artifacts": apply(root, part["artifacts"]),
+            "retirement": retired,
+            "artifacts": artifacts,
             "incremental": prune(root, part["incremental"]),
         }
         manager.update(
@@ -551,6 +632,7 @@ def perform(manager, row):
         name = "candidate:" + item["id"]
         if name in result:
             continue
+        _require_parked(manager)
         retire_candidate(manager, row, item)
         result[name] = {"retired": True}
         manager.update(
@@ -561,7 +643,7 @@ def perform(manager, row):
         name = "workspace:" + item["id"]
         if name in result:
             continue
-        retire_workspace(manager, item)
+        retire_workspace(manager, item, row=row, completed=result)
         result[name] = {"retired": True}
         manager.update(
             row,

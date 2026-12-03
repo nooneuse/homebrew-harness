@@ -272,7 +272,9 @@ class Operations:
     def park(self):
         if self.runtime.maintenance:
             self.runtime.maintenance.close()
-        with self.runtime.lock:
+        # Quiesce closed admission before this worker ran. Let any checkout
+        # already in progress leave its preparation path before parking.
+        with acquired(self.runtime.tick_lock, cancel_events=(self.stop,)), self.runtime.lock:
             self.runtime._pause_active_runs()
             handles = [
                 h

@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from homebrew_harness import Harness, HostConfig, ServiceSpec
@@ -14,6 +15,38 @@ from tests.runtime.test_interaction import eventually
 
 # These waits observe several native process/Git phases. Keep their execution,
 # authorization and verification budgets explicit and unchanged.
+
+
+class RepairWorkspacePathTests(unittest.TestCase):
+    def test_continuation_replay_rejects_symlinked_workspace_ancestors(self):
+        from homebrew_harness.services.work_actions import prepare_source
+
+        saved = {
+            "preserved": {},
+            "source": {},
+            "phase": "git_ready",
+            "origin": "head",
+            "target_commit": "base",
+            "conflicts": [],
+        }
+        for linked in ("continuations", "continuations/attempt/workspace"):
+            with self.subTest(linked=linked), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp).resolve()
+                control = base / "control"
+                outside = base / "outside"
+                outside.mkdir()
+                link = control / ".harness/delivery/repairs/work_fixture" / linked
+                link.parent.mkdir(parents=True)
+                link.symlink_to(outside, target_is_directory=True)
+                runtime = SimpleNamespace(
+                    id="service_fixture", store=SimpleNamespace(root=control)
+                )
+
+                with self.assertRaises(OSError):
+                    prepare_source(
+                        runtime, "work_fixture", {}, 0, "attempt", "digest", saved, None
+                    )
+                self.assertEqual(list(outside.iterdir()), [])
 
 
 class FlowTests(unittest.TestCase):
@@ -214,6 +247,49 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(service.delivery(row["id"])["state"], "delivered")
         self.assertTrue(service.delivery(row["id"])["quality"])
 
+    def test_prelaunch_continuation_delivers_from_its_isolated_workspace(self):
+        service = self.start(workspace_mode="isolated")
+        service.pause("execution")
+        work = service.work.submit("Fix the value from an explicitly selected draft.")
+        eventually(lambda: service.store.work(work.id)["state"] == "approved", 30)
+        work.pause()
+        before = service.store.work(work.id)
+        self.assertIsNone(before["run_id"])
+        self.assertIsNone(before.get("run_workspace"))
+        self.assertFalse(before.get("isolated_workspace"))
+
+        result = work.continue_from(
+            {
+                "mode": "fork",
+                "source_ref": "draft:" + work.id,
+                "reason": "Continue in a private copy of the selected draft.",
+                "start": True,
+            },
+            revision=before["revision"],
+            execution={"mode": "one_shot"},
+            request_id="prelaunch-continuation",
+        )
+        prepared = service.store.work(work.id)
+        root = Path(result["workspace"])
+        self.assertEqual(prepared["run_workspace"], str(root))
+        self.assertTrue(
+            root.is_relative_to(self.control / ".harness/delivery/repairs" / work.id)
+        )
+        self.assertIs(prepared["isolated_workspace"], True)
+        self.assertIsNone(prepared["run_id"])
+
+        service.resume()
+        target = eventually(lambda: self.pending_target(service), 120)
+        reviewed = service.store.work(work.id)
+        self.assertEqual(reviewed["run_locations"][reviewed["run_id"]], str(root))
+        self.assertEqual((root / "src/value.txt").read_text(), "1\n")
+        service.decide(target, "approve", decision_id="merge-continuation")
+        eventually(lambda: work.snapshot().state == "delivered", 80)
+        delivered = service.store.work(work.id)
+        self.assertIs(delivered["isolated_workspace"], True)
+        self.assertNotIn("workspace_sync", delivered)
+        self.assertEqual((self.workspace / "src/value.txt").read_text(), "0\n")
+
     def test_candidate_rechecks_original_goal_instead_of_source_run(self):
         (self.workspace / "unpublished.txt").write_text("another work")
         service = self.start()
@@ -393,6 +469,33 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(sum(kind == "pull-update" for kind, _ in self.peer.writes), 1)
         service.decide(request, "approve", decision_id="target")
         eventually(lambda: work.snapshot().state == "delivered", 80)
+
+    def test_ci_repair_rejects_a_symlinked_workspace_ancestor(self):
+        self.peer.ci_failure = True
+        service = self.start(auto_ci_fix=False)
+        work = service.work.submit("Fix the value regression within the original scope.")
+        request = eventually(
+            lambda: next((r for r in work.requests() if r.kind == "ci_repair"), None),
+            120,
+        )
+        before = service.store.work(work.id)
+        changeset = before["changeset_id"]
+        outside = self.base / "outside-repair"
+        outside.mkdir()
+        repairs = self.control / ".harness/delivery/repairs"
+        repairs.mkdir(parents=True, exist_ok=True)
+        (repairs / changeset).symlink_to(outside, target_is_directory=True)
+
+        service.decide(request, "approve", decision_id="reject-linked-repair")
+
+        def settled():
+            row = service.delivery(changeset)
+            return row if row["state"] in {"failed", "repairing"} else None
+
+        result = eventually(settled, 30)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(service.store.work(work.id)["run_id"], before["run_id"])
 
     def test_answer_ci_question_queues_new_diagnosis_with_current_context(self):
         reason = "Which CI compatibility guarantee applies?"
@@ -674,8 +777,11 @@ class FlowTests(unittest.TestCase):
         except InvalidInput:
             # Observation can invalidate this exact request before approval;
             # the accepted-action path must also preserve the changed target.
-            saved = service.runtime.maintenance.store.get("decisions", request.ref.id)
-            self.assertEqual(saved["state"], "superseded")
+            store = service.runtime.maintenance.store
+            saved = eventually(
+                lambda: decision if (decision := store.get("decisions", request.ref.id))["state"] == "superseded" else None,
+                60,
+            )
             self.assertGreater(saved["revision"], request.ref.revision)
         eventually(
             lambda: any(

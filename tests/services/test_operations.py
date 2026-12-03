@@ -1,12 +1,18 @@
 """Service operations preserve native ownership and keep HTTP controls observable."""
 
+import json
+import os
+import shutil
 import threading
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from homebrew_harness import RemoteService
 from homebrew_harness.contracts import SDKError
 from homebrew_harness.services.maintenance import Maintenance
+from homebrew_harness.services.operations import retention
 from tests.services import test_runtime as fixture
 from tests.runtime.test_interaction import eventually
 from tests.support.clients import reply
@@ -143,3 +149,150 @@ class OperationTests(unittest.TestCase):
         with self.assertRaises(SDKError):
             service.backup()
         self.assertFalse(service.operations()["items"])
+
+    def parked_isolated_work(self, **operations):
+        host, _ = self.host([reply("Done")])
+        service = host.services.start(self.spec(
+            workspace_mode="isolated", operations={"mode": "local", **operations},
+        ))
+        self.addCleanup(lambda: (service.close(), service.wait_closed(15)))
+        work = service.work.submit("Complete the isolated Work")
+        self.assertEqual(work.wait(20).snapshot.state, "review")
+        self.wait_operation(service, service.quiesce())
+        return service, work.id, Path(service.store.work(work.id)["run_workspace"])
+
+    def test_backup_mirrors_owned_checkouts_but_not_quarantine_or_primary(self):
+        folder = self.base / "backups"
+        folder.mkdir(mode=0o700)
+        service, identity, isolated = self.parked_isolated_work(backup_directory=str(folder))
+        repair = self.control / ".harness/delivery/repairs/fixture/workspace"
+        (repair / ".git").mkdir(parents=True)
+        (repair / ".git/HEAD").write_text("ref: refs/heads/work\n")
+        (repair / "draft.txt").write_text("repair draft")
+        (isolated / ".git").write_text("gitdir: ../repo.git\n")
+        (isolated / "src").mkdir()
+        (isolated / "src/draft.txt").write_text("isolated draft")
+        # This historically recorded repair root has no native database yet.
+        work = service.store.work(identity)
+        service.store.update_work(
+            service.runtime.header, identity,
+            run_locations={**work.get("run_locations", {}), "prior-repair": str(repair)},
+        )
+        quarantine = self.control / ".harness/service_operations/quarantine"
+        quarantine.mkdir(parents=True)
+        (quarantine / "outside").symlink_to(self.workspace, target_is_directory=True)
+        (self.workspace / "draft.txt").write_text("primary draft")
+
+        backup = self.wait_operation(service, service.backup())
+        manifest = json.loads((folder / backup["id"] / "manifest.json").read_text())
+        labels = {path: name for name, path in manifest["roots"].items()}
+        for root, names in ((isolated, ("src/draft.txt", ".git")), (repair, ("draft.txt", ".git/HEAD"))):
+            for name in names:
+                self.assertIn(labels[str(root)] + "/attachments/" + name, manifest["files"])
+        self.assertNotIn(labels[str(repair)] + "/database.sqlite3", manifest["files"])
+        self.assertFalse(any("/quarantine/" in name for name in manifest["files"]))
+
+        (self.workspace / "draft.txt").write_text("new primary draft")
+        (isolated / "src/draft.txt").unlink()
+        (isolated / "src").rmdir()
+        (isolated / "src").symlink_to(self.workspace, target_is_directory=True)
+        (isolated / ".git").write_text("changed pointer")
+        (isolated / "stale.txt").write_text("stale isolated draft")
+        (repair / "draft.txt").unlink()
+        (repair / "draft.txt").mkdir()
+        (repair / "draft.txt/stale").write_text("stale repair draft")
+        (repair / ".git/stale").write_text("stale Git state")
+        (repair / ".env").write_text("excluded from the backup namespace")
+        self.wait_operation(service, service.restore_backup(backup["id"]))
+
+        self.assertFalse((isolated / "src").is_symlink())
+        self.assertEqual((isolated / "src/draft.txt").read_text(), "isolated draft")
+        self.assertEqual((isolated / ".git").read_text(), "gitdir: ../repo.git\n")
+        self.assertFalse((isolated / "stale.txt").exists())
+        self.assertEqual((repair / "draft.txt").read_text(), "repair draft")
+        self.assertEqual((repair / ".git/HEAD").read_text(), "ref: refs/heads/work\n")
+        self.assertFalse((repair / ".git/stale").exists())
+        self.assertTrue((repair / ".env").exists())
+        self.assertEqual((self.workspace / "draft.txt").read_text(), "new primary draft")
+
+    def test_retention_apply_rejects_a_preview_after_unpark(self):
+        service, _, _ = self.parked_isolated_work()
+        plan = self.wait_operation(service, service.retention_preview())
+        self.wait_operation(service, service.resume_operations())
+        # Execute directly to exercise the worker's guard, not command admission.
+        with self.assertRaisesRegex(ValueError, "requires parked"):
+            service.runtime.operations.perform({"kind": "retention_apply", "payload": {"id": plan["id"]}})
+
+    def test_open_discussion_pins_failed_work_workspace(self):
+        service, identity, workspace = self.parked_isolated_work(candidate_retention_days=1)
+        service.store.update_work(
+            service.runtime.header, identity, state="failed", created_at=time.time() - 2 * 86400,
+        )
+        discussion = {
+            "id": "discussion_fixture", "work_id": identity, "state": "waiting_participant",
+            "checkpoint": "service:" + service.id,
+        }
+        with service.store.db.write() as conn:
+            service.store.db._put(conn, "service_discussions", discussion["id"], discussion)
+        pinned = self.wait_operation(service, service.retention_preview())
+        self.assertEqual(pinned["result"]["workspaces"], [])
+
+        with service.store.db.write() as conn:
+            service.store.db._put(conn, "service_discussions", discussion["id"], {**discussion, "state": "settled"})
+        settled = self.wait_operation(service, service.retention_preview())
+        self.assertEqual([item["workspace"] for item in settled["result"]["workspaces"]], [str(workspace)])
+
+    def test_workspace_retirement_replays_after_intent_rename_and_removal(self):
+        service, identity, workspace = self.parked_isolated_work(candidate_retention_days=1)
+        service.store.update_work(
+            service.runtime.header, identity, state="failed", created_at=time.time() - 2 * 86400,
+        )
+        plan = self.wait_operation(service, service.retention_preview())
+        item, = plan["result"]["workspaces"]
+        key = "workspace:" + item["id"]
+        quarantine = self.control / ".harness/service_operations/quarantine/workspaces" / identity / workspace.parent.name
+        manager = service.runtime.operations
+        rename, rmtree, update = os.rename, shutil.rmtree, manager.update
+
+        def interrupt_rename(src, dst, *args, **kwargs):
+            if src == workspace.parent.name and kwargs.get("src_dir_fd") is not None:
+                raise ValueError("Interrupted before workspace rename.")
+            return rename(src, dst, *args, **kwargs)
+
+        def interrupt_remove(path, *args, **kwargs):
+            if path == workspace.parent.name and kwargs.get("dir_fd") is not None:
+                raise ValueError("Interrupted before quarantine removal.")
+            return rmtree(path, *args, **kwargs)
+
+        def interrupt_progress(row, **changes):
+            if key in changes.get("progress", {}).get("completed", {}):
+                raise ValueError("Interrupted before retirement progress publication.")
+            return update(row, **changes)
+
+        def blocked(row, detail):
+            saved = eventually(lambda: manager.get(row["id"]) if manager.get(row["id"])["state"] == "blocked" else None, 15)
+            self.assertIn(detail, saved["error_detail"])
+
+        with patch.object(retention.os, "rename", side_effect=interrupt_rename):
+            row = service.retention_apply(plan["id"])
+            blocked(row, "before workspace rename")
+        self.assertTrue(workspace.exists())
+        self.assertFalse(quarantine.exists())
+        marked = service.store.work(identity)
+        self.assertEqual(marked["retired_workspaces"], [str(workspace)])
+
+        with patch.object(retention.shutil, "rmtree", side_effect=interrupt_remove) as remove:
+            remove.avoids_symlink_attacks = rmtree.avoids_symlink_attacks
+            service.retry_operation(row["id"])
+            blocked(row, "before quarantine removal")
+        self.assertFalse(workspace.exists())
+        self.assertTrue(quarantine.is_dir())
+
+        with patch.object(manager, "update", side_effect=interrupt_progress):
+            service.retry_operation(row["id"])
+            blocked(row, "before retirement progress publication")
+        self.assertFalse(quarantine.exists())
+
+        done = self.wait_operation(service, service.retry_operation(row["id"]))
+        self.assertEqual(done["result"][key], {"retired": True})
+        self.assertEqual(service.store.work(identity)["revision"], marked["revision"])

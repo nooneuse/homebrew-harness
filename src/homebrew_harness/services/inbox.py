@@ -32,6 +32,34 @@ TITLES = {
 }
 
 
+def _encoded_size(value):
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
+
+
+def _response_size(service_id, result):
+    return _encoded_size({"version": VERSION, "service_id": service_id, "ok": True, "result": result})
+
+
+def bounded_requests(service_id, requests):
+    """Frame the public list without presenting partial approval arguments."""
+    capacity = current_limits().control_frame_bytes - _response_size(service_id, [])
+    remaining = capacity
+    selected = []
+    for request in requests:
+        size = _encoded_size(request)
+        if size > capacity:
+            # A large detailed request is still available as an inbox preview.
+            continue
+        size += 2 if selected else 0  # JSON list separator
+        if size > remaining:
+            break
+        selected.append(request)
+        remaining -= size
+    if capacity < 0 or (requests and not selected):
+        raise ValueError("Detailed requests cannot fit in the control frame; use the inbox.")
+    return selected
+
+
 def _display(value, limit, redact_text=redact):
     # Redact before clipping, and strip terminal controls and Unicode format controls.
     value = " ".join("".join(c if c.isprintable() else " " for c in redact_text(value)).split())
@@ -40,6 +68,14 @@ def _display(value, limit, redact_text=redact):
 
 def _preview(*parts):
     return "\n".join(part for part in parts if isinstance(part, str) and part.strip())
+
+
+def _redact_subject(subject, redact_text):
+    if isinstance(subject, dict):
+        return {key: _redact_subject(value, redact_text) for key, value in subject.items()}
+    if isinstance(subject, list):
+        return [_redact_subject(value, redact_text) for value in subject]
+    return redact_text(subject) if isinstance(subject, str) else subject
 
 
 def _item(runtime, request, run_work, redact_text):
@@ -99,6 +135,8 @@ def _item(runtime, request, run_work, redact_text):
         "action_type": "question" if question else "approval",
         "state": request["state"],
         "group_key": group,
+        "work_id": work_id,
+        **({"subject": _redact_subject(subject, redact_text)} if subject is not None else {}),
         "title": _display(title, 100, redact_text),
         "preview": _display(preview or request.get("reason") or request.get("question") or "", 500, redact_text),
         "expires_at": request.get("expires_at"),
@@ -201,19 +239,25 @@ def build_inbox(runtime, *, work_id=None, include_expired=False, limit=50, redac
     budget = current_limits().control_frame_bytes
     while True:
         result = _result(selected, maintenance=runtime.maintenance is not None)
-        envelope = {"version": VERSION, "service_id": runtime.id, "ok": True, "result": result}
-        if len(json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode()) <= budget:
+        if _response_size(runtime.id, result) <= budget:
             return result
-        if not selected:
-            raise ValueError("Inbox summary cannot fit in the control frame.")
-        if len(selected) == 1 and selected[0]["preview"]:
-            # Prefer preserving at least one exact reference to dropping all
-            # requests merely because the first item's display text is long.
-            selected[0]["preview"] = _display(
-                selected[0]["preview"], len(selected[0]["preview"]) // 2
-            ) if len(selected[0]["preview"]) > 2 else ""
-        else:
+        if len(selected) > 1:
             selected.pop()
+            continue
+        if selected:
+            item = selected[0]
+            # Preserve the last exact reference ahead of optional display data.
+            if item["preview"]:
+                preview = item["preview"]
+                item["preview"] = _display(preview, len(preview) // 2) if len(preview) > 2 else ""
+                continue
+            if "subject" in item:
+                del item["subject"]
+                continue
+            if item["title"]:
+                item["title"] = ""
+                continue
+        raise ValueError("Inbox summary cannot fit in the control frame.")
 
 
 def _resolve_decisions(runtime, actions, work_id, snapshot, limit):
@@ -245,29 +289,39 @@ def _resolve_decisions(runtime, actions, work_id, snapshot, limit):
         elif snapshot is None:
             raise ValueError("Inbox indices and bare IDs require --snapshot DIGEST; otherwise use REQUEST_ID:REVISION.")
 
-    indices = {}
+    pending, indices = {}, {}
     if snapshot is not None:
         current = build_inbox(runtime, work_id=work_id, limit=limit)
         if current["digest"] != snapshot:
             raise ValueError("Inbox changed since snapshot; list the inbox again.")
         pending = {item["ref"]["id"]: item for item in current["items"] if item["state"] == "pending"}
         indices = {str(item["index"]): identity for identity, item in pending.items()}
-    else:
-        # Exact refs don't depend on the rendered list's page or byte budget.
-        pending = {request["ref"]["id"]: request for request in runtime.requests(work_id)}
-        for identity, _ in exact.values():
-            if identity not in pending:
+
+    # Neither the list's page nor its byte budget limits exact references.
+    wanted = dict.fromkeys(identity for identity, _ in exact.values())
+    exact_pending = {identity: pending[identity] for identity in wanted if identity in pending}
+    if wanted.keys() - exact_pending.keys():
+        for request in runtime.requests(work_id):
+            identity = request["ref"]["id"]
+            if identity in wanted:
+                exact_pending[identity] = request
+        for identity in wanted:
+            if identity not in exact_pending:
                 raw = runtime.store.db.get("service_decisions", identity)
                 if raw and raw["service_id"] == runtime.id and raw["state"] == "pending":
                     request = request_views.project(runtime.maintenance, raw, work_id)
                     if request:
-                        pending[identity] = request
+                        exact_pending[identity] = request
 
     refs, decisions, extra = [], [], set()
     for action in actions:
         token = action["token"]
-        identity, revision = exact[token] if token in exact else (indices.get(token, token), None)
-        item = pending.get(identity)
+        if token in exact:
+            identity, revision = exact[token]
+            item = exact_pending.get(identity)
+        else:
+            identity, revision = indices.get(token, token), None
+            item = pending.get(identity)
         if (
             not item or item["state"] != "pending" or expired(item.get("expires_at"), time.time())
             or (revision is not None and item["ref"]["revision"] != revision)
@@ -294,6 +348,51 @@ def _complete(result, decisions):
     return all(result["results"].get(d["id"], {}).get("state") not in {None, "unknown"} for d in decisions)
 
 
+def _decision_receipt(command):
+    # Frozen replay data from older versions is not part of the public receipt.
+    return {k: command[k] for k in ("service_id", "method", "payload", "result", "checkpoint")}
+
+
+def _compact_decision_result(result):
+    return {
+        **result,
+        "results": {identity: {"state": item["state"]} for identity, item in result["results"].items()},
+        "details_omitted": True,
+    }
+
+
+def fit_decision_receipt(service_id, receipt, *, storing=False):
+    """Bound the receipt envelope, which is larger than the command reply."""
+    budget = current_limits().control_frame_bytes
+    receipt = _decision_receipt(receipt)
+
+    def fits(value):
+        return _response_size(service_id, redact(value) if storing else value) <= budget
+
+    if fits(receipt):
+        return receipt
+    compact = {**receipt, "result": _compact_decision_result(receipt["result"])}
+    if fits(compact):
+        return compact
+    raise ValueError("Inbox decision receipt cannot fit in the control frame.")
+
+
+def _check_decision_capacity(service_id, command, frozen, request_id):
+    # Reserve room for every ID and the longest per-item state, even if some
+    # outcomes are unknown. If that projection cannot fit, accept no decisions.
+    result = _compact_decision_result({
+        "batch_id": frozen["batch_id"],
+        "results": {d["id"]: {"state": "confirmed"} for d in frozen["resolved_decisions"]},
+        "complete": False,
+        "request_id": request_id,
+    })
+    receipt = {**_decision_receipt(command), "result": result}
+    if _response_size(service_id, redact(receipt)) > current_limits().control_frame_bytes:
+        raise ValueError(
+            "Inbox decision receipt cannot fit in the control frame; use a smaller batch or a shorter request ID."
+        )
+
+
 def decide_inbox(runtime, *, actions, work_id=None, snapshot=None, limit=50, request_id):
     from .delivery.batches import DecisionBatches
 
@@ -310,7 +409,7 @@ def decide_inbox(runtime, *, actions, work_id=None, snapshot=None, limit=50, req
             if command["payload"] != signature:
                 raise ValueError("Control request_id has another command payload.")
             if command["result"]["complete"]:
-                return command["result"]
+                return fit_decision_receipt(runtime.id, command)["result"]
             frozen = db._get(conn, _REPLAY_SECTION, key)
             if frozen is None:
                 # Recover an interrupted decision accepted before this upgrade.
@@ -340,16 +439,19 @@ def decide_inbox(runtime, *, actions, work_id=None, snapshot=None, limit=50, req
             db._put(conn, "service_commands", key, command)
             # Execute exactly what replay will load, including storage redaction.
             frozen = db._get(conn, _REPLAY_SECTION, key)
+        _check_decision_capacity(runtime.id, command, frozen, request_id)
 
     decisions = frozen["resolved_decisions"]
     result = batches.apply(frozen["batch_id"], frozen["revision"], decisions, request_id)
     result["complete"] = _complete(result, decisions)
     with db.write() as conn:
         runtime.store.guard(conn, runtime.header)
-        db._put(conn, "service_commands", key, {**command, "result": result})
+        receipt = fit_decision_receipt(runtime.id, {**command, "result": result}, storing=True)
+        db._put(conn, "service_commands", key, receipt)
         if result["complete"]:
             conn.execute("DELETE FROM records WHERE section=? AND key=?", (_REPLAY_SECTION, key))
-        return db._get(conn, "service_commands", key)["result"]
+        saved = db._get(conn, "service_commands", key)
+        return fit_decision_receipt(runtime.id, saved)["result"]
 
 
 def _renew(maintenance, conn, request):

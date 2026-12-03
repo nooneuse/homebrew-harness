@@ -78,6 +78,7 @@ class ServiceRuntime:
         self.spec = ServiceSpec(**store.get(identity)["spec"])
         self.spec.validate_location(store.root)
         self.lock = threading.RLock()
+        self.tick_lock = threading.Lock()
         self.transition_lock = threading.Lock()
         self.workers = Workers()
         self.shutdown = Shutdown()
@@ -377,8 +378,9 @@ class ServiceRuntime:
                         )
                     elif meta.get("operations_phase", "active") == "active":
                         phase = "tick"
-                        self.tick()
-                        self.phase_succeeded(phase, meta)
+                if phase == "tick":
+                    self.tick()
+                    self.phase_succeeded(phase, meta)
                 if time.monotonic() - heartbeat >= 1:
                     phase = "heartbeat"
                     self.store.update(self.header, heartbeat_at=time.time())
@@ -458,8 +460,21 @@ class ServiceRuntime:
                 self.current = None
 
     def tick(self):
-        self.approval_review.tick()
+        # The coordinator is the only admitter. A concurrent tick must not
+        # wait while holding the control lock during isolated preparation.
+        if not self.tick_lock.acquire(blocking=False):
+            return
+        try:
+            with self.lock:
+                self._tick()
+        finally:
+            self.tick_lock.release()
+
+    def _tick(self):
         meta = self.store.get(self.id)
+        if meta["state"] in {"stopping", "stopped"} or meta.get("operations_phase", "active") != "active":
+            return
+        self.approval_review.tick()
         if meta["state"] == "running":
             self.store.poll_schedules(self.header)
         pending = self._pending_recovery(meta)
@@ -495,7 +510,6 @@ class ServiceRuntime:
             advance(work, start_new=False)
 
         live_works = self.store.active_works(self.id)
-        max_live = self._max_live_works()
         if meta["state"] == "running":
             inactive = TERMINAL | {"waiting", "paused", "blocked"}
             actively_running = 0
@@ -503,7 +517,7 @@ class ServiceRuntime:
                 if work["id"] in failures:
                     # Unknown native ownership is not a free execution slot.
                     actively_running += 1
-                elif work.get("run_id") and not work.get("pause_requested"):
+                elif work.get("run_id"):
                     try:
                         status = self.child_for(work).run_store.get(work["run_id"])["status"]
                         actively_running += status not in inactive
@@ -522,24 +536,30 @@ class ServiceRuntime:
                             actively_running += 1
                 live_works = self.store.active_works(self.id)
 
-            live_count = len(live_works)
-            if actively_running < self.spec.max_concurrent_works and live_count < max_live:
+            # The Work queue limit already bounds outstanding Work. Waiting
+            # Runs must not consume an additional admission quota.
+            if actively_running < self.spec.max_concurrent_works:
                 for work in self.store.ready_works(self.id):
-                    if advance(work):
+                    if advance(work) or (
+                        work["id"] in failures
+                        and self.store.work(work["id"], self.id)["state"] == "in_progress"
+                    ):
                         actively_running += 1
-                        live_count += 1
-                    elif work["id"] in failures and self.store.work(work["id"], self.id)["state"] == "in_progress":
-                        actively_running += 1
-                        live_count += 1
-                    if actively_running >= self.spec.max_concurrent_works or live_count >= max_live:
+                    if actively_running >= self.spec.max_concurrent_works or not self._launching_allowed(self.store.get(self.id)):
                         break
-                live_works = self.store.active_works(self.id)
-        self._publish_active_works(meta, live_works[:max_live])
+        observed = self.store.get(self.id)
+        if observed["state"] not in {"stopping", "stopped"} and observed.get("operations_phase", "active") == "active":
+            self._publish_active_works(observed, self.store.active_works(self.id)[:self._active_summary_limit()])
         if failures:
             raise next(iter(failures.values()))
 
-    def _max_live_works(self):
+    def _active_summary_limit(self):
+        # Keep the persisted status projection bounded independently of admission.
         return min(self.spec.queue_limit, max(self.spec.max_concurrent_works * 4, 8))
+
+    @staticmethod
+    def _launching_allowed(meta):
+        return meta["state"] == "running" and meta.get("operations_phase", "active") == "active"
 
     def _publish_active_works(self, meta, works):
         active = [{"work_id": w["id"], "run_id": w["run_id"], "state": w["state"]} for w in works]
@@ -618,12 +638,95 @@ class ServiceRuntime:
         key = stable_id("run", str(child.workdir), work["launch_id"])
         submission = child.store.get("api_submissions", key)
         # Native acceptance commits its own receipt before we can link the Run.
-        # Recover that receipt even when paused or stopping, without starting it.
+        # Recover that receipt even when paused, cancelled, or stopping; callers
+        # apply the saved intent rather than starting a second Run.
         return self._bind_run(work, child, submission["id"]) if submission else work
+
+    def _request_work_authority(self, conn, work):
+        triage = work.get("triage")
+        if triage and work.get("triage_revision") == work["requirements_revision"] and triage.get("scope"):
+            self.maintenance.store.work_request(conn, work, triage)
+
+    def _admit_run(self, work):
+        """Validate the prepared revision immediately before native submission."""
+        with self.store.db.write() as conn:
+            meta = self.store.guard(conn, self.header)
+            current = self.store.db._get(conn, "service_work", work["id"])
+            if current["revision"] != work["revision"] or current.get("run_id"):
+                return None
+            state = current["state"]
+            if state not in {"approved", "in_progress"}:
+                return None
+            changes = {}
+            if current.get("cancel_requested"):
+                changes["state"] = "cancelled"
+            elif not self._launching_allowed(meta) or current.get("pause_requested"):
+                changes["state"] = "approved"
+            elif self.maintenance and not self.maintenance.store.valid_authority(current):
+                self._request_work_authority(conn, current)
+                changes.update(state="proposed", error="authority_required")
+            else:
+                changes["state"] = "in_progress"
+            if any(current.get(key) != value for key, value in changes.items()):
+                current.update(changes, revision=current["revision"] + 1)
+                self.store.db._put(conn, "service_work", work["id"], current)
+            return current if current["state"] == "in_progress" else None
+
+    def _prepare_isolated_launch(self, work):
+        # The tick lock keeps admission serial, while controls can interleave
+        # with the slow checkout. Provisioning publishes only its input revision.
+        self.lock.release()
+        try:
+            return prepare_work_workspace(self, work)
+        finally:
+            self.lock.acquire()
+
+    def _start_prepared_run(self, meta, work, child):
+        from homebrew_harness.execution.providers.backends import backend_scope
+        from homebrew_harness.runs.spec import RunSpec
+
+        with self.transition_lock:
+            work = self._admit_run(work)
+            if work is None:
+                return None
+            try:
+                with backend_scope(meta["binding"]):
+                    handle = child.runs.start(
+                        RunSpec(**work["run_spec"]),
+                        request_id=work["launch_id"],
+                        **({"_coding_resources": meta["binding"]["coding_resources"]}
+                           if self.spec.preset == "self_maintenance" else {}),
+                    )
+            except Exception as error:
+                # Native acceptance might have persisted before raising. Bind
+                # only our exact submission, never an unrelated workspace Run.
+                work = self._recover_run_link(work)
+                if work.get("run_id"):
+                    return work
+                busy = False
+                db = child.store.backend()
+                if db.exists():
+                    with db.connection() as conn:
+                        busy = conn.execute(
+                            "SELECT 1 FROM records WHERE section='runs' AND "
+                            "(json_extract(value,'$.status') NOT IN ('completed','failed','cancelled') "
+                            "OR json_extract(value,'$.finalized_at') IS NULL) LIMIT 1"
+                        ).fetchone() is not None
+                failure = failure_fields(error, phase="run_start")
+                if busy:
+                    failure["error"] = "workspace_busy"
+                self.store.update_work(
+                    self.header, work["id"], state="approved" if busy else "failed", **failure,
+                )
+                return None
+            return self._bind_run(work, child, handle.id)
 
     def _tick_work(self, meta, work, *, start_new=True):
         """Supervise one Work; return True only when this tick starts its Run."""
         work = self._recover_run_link(work)
+        if not work.get("run_id") and work.get("cancel_requested"):
+            self.store.update_work(self.header, work["id"], state="cancelled")
+            return False
         started = False
         if self.maintenance is not None:
             from .work_progress import import_run, route, install_context
@@ -632,7 +735,7 @@ class ServiceRuntime:
                 native = self.child_for(work).run_store.get(work["run_id"])
                 import_run(self, work, native)
                 work = self.store.work(work["id"], self.id)
-            if route(self, work):
+            if not (work.get("run_id") and work.get("cancel_requested")) and route(self, work):
                 if work.get("run_id"):
                     latest = self.store.work(work["id"], self.id)
                     if latest["state"] != "in_progress":
@@ -642,13 +745,9 @@ class ServiceRuntime:
         if self.maintenance is not None and not self.maintenance.store.valid_authority(
             work
         ):
-            if (
-                work.get("triage")
-                and work.get("triage_revision") == work["requirements_revision"]
-                and work["triage"].get("scope")
-            ):
-                with self.store.db.write() as conn:
-                    self.maintenance.store.work_request(conn, work, work["triage"])
+            with self.store.db.write() as conn:
+                self.store.guard(conn, self.header)
+                self._request_work_authority(conn, work)
             if work["run_id"] and work["state"] == "in_progress":
                 work = self.store.update_work(
                     self.header,
@@ -667,7 +766,7 @@ class ServiceRuntime:
         if not work["run_id"]:
             if (
                 not start_new
-                or meta["state"] != "running"
+                or not self._launching_allowed(self.store.get(self.id))
                 or work.get("pause_requested")
                 or work.get("cancel_requested")
             ):
@@ -689,45 +788,26 @@ class ServiceRuntime:
             if (shared_mode or uses_shared) and delivery and delivery.preparing:
                 return False
             if fresh_isolated:
-                work = prepare_work_workspace(self, work)
+                try:
+                    work = self._prepare_isolated_launch(work)
+                except Exception:
+                    current = self.store.work(work["id"], self.id)
+                    if current["revision"] != work["revision"] or not self._launching_allowed(self.store.get(self.id)):
+                        return False
+                    raise
+            if not self._launching_allowed(self.store.get(self.id)):
+                return False
             child = self.child_for(work)
-            if self.maintenance and self.maintenance.delivery:
-                work = self.maintenance.delivery.baseline(work, child)
+            if delivery:
+                work = delivery.baseline(work, child)
             if self.maintenance:
                 from .requirements import install
 
                 install(self.maintenance.store, work, child.workdir)
-            self.store.update_work(self.header, work["id"], state="in_progress")
-            try:
-                from homebrew_harness.execution.providers.backends import backend_scope
-
-                with backend_scope(meta["binding"]):
-                    handle = child.runs.start(
-                        __import__(
-                            "homebrew_harness.runs.spec", fromlist=["RunSpec"]
-                        ).RunSpec(**work["run_spec"]),
-                        request_id=work["launch_id"],
-                        **({"_coding_resources": meta["binding"]["coding_resources"]}
-                           if self.spec.preset == "self_maintenance" else {}),
-                    )
-            except Exception as error:
-                # External work may occupy this workspace. Never control or cancel it.
-                with child.store.backend().connection() as conn:
-                    busy = conn.execute(
-                        "SELECT 1 FROM records WHERE section='runs' AND (json_extract(value,'$.status') NOT IN ('completed','failed','cancelled') OR json_extract(value,'$.finalized_at') IS NULL) LIMIT 1"
-                    ).fetchone()
-                self.store.update_work(
-                    self.header,
-                    work["id"],
-                    state="approved" if busy else "failed",
-                    **{
-                        **failure_fields(error, phase="run_start"),
-                        **({"error": "workspace_busy"} if busy else {}),
-                    },
-                )
+            work = self._start_prepared_run(meta, work, child)
+            if work is None:
                 return False
             started = True
-            work = self._bind_run(work, child, handle.id)
         else:
             child = self.child_for(work)
         handle = self._handle(work)
@@ -737,11 +817,14 @@ class ServiceRuntime:
         controls = child.store.get("run_controls", handle.id, {})
         status = state["status"]
         if work.get("cancel_requested") and status not in TERMINAL:
-            if controls.get("action") != "cancel":
-                handle.cancel()
+            self._cancel_run(child, handle)
         elif meta["state"] == "paused" or work.get("pause_requested"):
             if status not in TERMINAL | {"paused", "blocked"}:
                 self._pause_run(work, child, handle, service_paused=meta["state"] == "paused")
+                # A recovered waiting Run can have persisted pause intent but
+                # no live supervisor left to carry it through cleanup.
+                if handle.workers.wait(0):
+                    handle.supervise()
         elif work.get("service_paused"):
             if status == "paused" and state["cleanup_complete"]:
                 handle.resume()
@@ -841,25 +924,55 @@ class ServiceRuntime:
                 if child.run_store.get(handle.id)["status"] not in TERMINAL:
                     raise
 
-    def _pause_active_runs(self):
-        """Persist pause intent and attach any missing supervisors before draining."""
-        for work in self.store.active_works(self.id):
-            work = self._recover_run_link(work)
-            if not work.get("run_id"):
-                continue
-            child = self.child_for(work)
-            handle = self._handle(work)
-            native = child.run_store.get(handle.id)
-            if native["status"] not in TERMINAL | {"paused", "blocked"}:
+    def _cancel_run(self, child, handle):
+        if child.store.get("run_controls", handle.id, {}).get("action") != "cancel":
+            try:
+                handle.cancel()
+            except ValueError:
+                if child.run_store.get(handle.id)["status"] not in TERMINAL:
+                    raise
+        if not handle.owned:
+            # cancel() may start cleanup on a recovered handle without
+            # registering it among the child Harness's owned handles.
+            handle.supervise()
+
+    def _drain_run(self, work):
+        work = self._recover_run_link(work)
+        if not work.get("run_id"):
+            if work.get("cancel_requested"):
+                self.store.update_work(self.header, work["id"], state="cancelled")
+            return
+        child = self.child_for(work)
+        handle = self._handle(work)
+        native = child.run_store.get(handle.id)
+        if native["status"] not in TERMINAL:
+            if work.get("cancel_requested"):
+                self._cancel_run(child, handle)
+            elif native["status"] not in {"paused", "blocked"}:
                 self._pause_run(work, child, handle, service_paused=True)
-                native = child.run_store.get(handle.id)
-            needs_supervision = (
-                native["status"] not in TERMINAL | {"paused", "blocked"}
-                or not native.get("cleanup_complete")
-                or (native["status"] in TERMINAL and not native.get("finalized_at"))
-            )
-            if needs_supervision and handle.workers.wait(0):
-                handle.supervise()
+            native = child.run_store.get(handle.id)
+        needs_supervision = (
+            native["status"] not in TERMINAL | {"paused", "blocked"}
+            or not native.get("cleanup_complete")
+            or (native["status"] in TERMINAL and not native.get("finalized_at"))
+        )
+        if needs_supervision and handle.workers.wait(0):
+            handle.supervise()
+
+    def _pause_active_runs(self):
+        """Signal every Work even if one workspace cannot be drained safely."""
+        first_error = None
+        for work in self.store.active_works(self.id):
+            try:
+                self._drain_run(work)
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+                self.store.update_work(
+                    self.header, work["id"], **failure_fields(error, phase="run_drain"),
+                )
+        if first_error is not None:
+            raise first_error
 
     def _settle_drained_runs(self):
         """Publish completed outcomes without starting another native writer."""
@@ -870,7 +983,7 @@ class ServiceRuntime:
                 if native["status"] in TERMINAL and native.get("finalized_at") and native["cleanup_complete"]:
                     self._tick_work(meta, work, start_new=False)
         works = self.store.active_works(self.id)
-        self._publish_active_works(self.store.get(self.id), works[:self._max_live_works()])
+        self._publish_active_works(self.store.get(self.id), works[:self._active_summary_limit()])
 
     def work_snapshot(self, identity):
         work = self.store.work(identity, self.id)
@@ -1093,7 +1206,7 @@ class ServiceRuntime:
                     "checkpoint": "service:" + self.id,
                 }
                 self.store.db._put(conn, "service_commands", key, prior)
-        target = self.store.work(target["id"], self.id)
+        target = self._recover_run_link(self.store.work(target["id"], self.id))
         if not target["run_id"]:
             if method not in {
                 "work_cancel",
@@ -1122,8 +1235,8 @@ class ServiceRuntime:
             state = handle.snapshot().state
             changes = {}
             if method == "work_cancel":
-                if state not in {"completed", "cancelled", "failed"}:
-                    handle.cancel()
+                if state not in TERMINAL:
+                    self._cancel_run(self.child_for(target), handle)
                 changes = {"cancel_requested": True}
             elif method == "work_pause":
                 if state not in {"completed", "cancelled", "failed", "paused"}:
@@ -1367,13 +1480,21 @@ class ServiceRuntime:
             if method == "schedules":
                 return self.store.page(self.id, section="service_jobs", **payload)
             if method == "requests":
-                return self.requests(payload.get("work_id"))
+                from .inbox import bounded_requests
+
+                # Approval review and exact batch lookup use the full internal view.
+                return bounded_requests(self.id, self.requests(payload.get("work_id")))
             if method == "service_inbox":
                 from .inbox import build_inbox
 
                 return build_inbox(self, **payload)
             if method == "receipt":
-                return self.store.receipt(self.id, payload["request_id"])
+                receipt = self.store.receipt(self.id, payload["request_id"])
+                if receipt and receipt["method"] == "inbox_decide":
+                    from .inbox import fit_decision_receipt
+
+                    return fit_decision_receipt(self.id, receipt)
+                return receipt
             request_id = request_id or "command_" + uuid.uuid4().hex
             if method == "tick":
                 return self.store.command(
@@ -1435,7 +1556,8 @@ class ServiceRuntime:
             from homebrew_harness.runtime.runtime_control import ClosePending
 
             raise ClosePending("Owned Work operations still need cleanup.")
-        with self.lock:
+        # Do not publish stopped while an isolated checkout can still write.
+        with self.tick_lock, self.lock:
             if not self.children_closing:
                 self._pause_active_runs()
                 self.children_closing = True

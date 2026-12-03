@@ -1319,9 +1319,14 @@ class DeliveryStore:
             row.update(state="delivered", delivered_at=time.time())
             if current_work:
                 work.update(state="delivered", delivered_at=row["delivered_at"], revision=work["revision"] + 1)
-                source = row.get("source_workspace")
-                if work.get("isolated_workspace") or (
-                    source and is_isolated_workspace(self.runtime.store.root, Path(source))
+                source = row.get("source_workspace") or work.get("run_workspace")
+                if (
+                    work.get("isolated_workspace")
+                    or self.runtime.spec.workspace_mode == "isolated"
+                    or (
+                        source
+                        and is_isolated_workspace(self.runtime.store.root, Path(source))
+                    )
                 ):
                     work.pop("workspace_sync", None)
                 else:

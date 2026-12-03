@@ -3,6 +3,7 @@
 from homebrew_harness.runtime.limits import expired, minimum, remaining
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -13,8 +14,9 @@ from homebrew_harness.execution.model_gateway import Deadline
 from homebrew_harness.execution.test_runner import load_test_runner
 from homebrew_harness.services.protocol import request_key, fingerprint
 from homebrew_harness.services.maintenance_spec import within
-from homebrew_harness.services.work_workspaces import workspace_in_use
+from homebrew_harness.services.work_workspaces import REPAIR_ROOT, workspace_in_use
 from homebrew_harness.security.data_boundary import redact
+from homebrew_harness.security.safe_files import SafeFile
 from .spec import read_values
 from .git import GitBackend, StaleDelivery
 from .store import DeliveryStore
@@ -969,14 +971,14 @@ class Delivery:
             "draft:" + work["id"],
             "ci-draft-" + row["id"] + "-" + str(count),
         )
-        directory = (
-            self.runtime.store.root
-            / ".harness/delivery/repairs"
-            / row["id"]
-            / str(count)
-            / __import__("uuid").uuid4().hex
+        control = self.runtime.store.root
+        relative = (
+            REPAIR_ROOT / row["id"] / str(count) / __import__("uuid").uuid4().hex
         )
-        directory.mkdir(parents=True, exist_ok=True)
+        with SafeFile(control, str(relative), create_parents=True) as entry:
+            os.mkdir(entry.parts[-1], 0o700, dir_fd=entry.fds[-1])
+            os.fsync(entry.fds[-1])
+        directory = control / relative
         import shutil
 
         workspace = directory / "workspace"
@@ -1090,6 +1092,10 @@ class Delivery:
             current.update(
                 state="approved",
                 run_workspace=str(workspace),
+                isolated_workspace=bool(
+                    current.get("isolated_workspace")
+                    or self.runtime.spec.workspace_mode == "isolated"
+                ),
                 run_history=[*current.get("run_history", []), current["run_id"]],
                 run_id=None,
                 run_spec=spec.data(),
@@ -1124,7 +1130,6 @@ class Delivery:
 
     def sync_pending(self):
         import hashlib
-        from homebrew_harness.security.safe_files import SafeFile
         from homebrew_harness.execution.execution_leases import (
             file_update_batch,
             file_update_lease,
