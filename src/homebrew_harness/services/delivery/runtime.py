@@ -13,6 +13,7 @@ from homebrew_harness.execution.model_gateway import Deadline
 from homebrew_harness.execution.test_runner import load_test_runner
 from homebrew_harness.services.protocol import request_key, fingerprint
 from homebrew_harness.services.maintenance_spec import within
+from homebrew_harness.services.work_workspaces import workspace_in_use
 from homebrew_harness.security.data_boundary import redact
 from .spec import read_values
 from .git import GitBackend, StaleDelivery
@@ -416,17 +417,17 @@ class Delivery:
             if not work.get("baseline"):
                 raise ValueError("Work has no frozen input baseline.")
             with self.runtime.lock:
-                active = self.runtime.store.next_work(self.ms.id)
-                if active and active["state"] == "in_progress":
+                workspace = Path(work.get("run_workspace") or self.runtime.spec.workspace)
+                if workspace_in_use(self.runtime, workspace):
                     return
-                self.preparing = True
+                workspace = self.runtime.child_for(work).workdir
                 row = self.store.update(
                     "changesets",
                     row["id"],
                     state="preparing",
                     attempts=row["attempts"] + 1,
                 )
-                workspace = self.runtime.child_for(work).workdir
+                self.preparing = True
             try:
                 previous = (
                     self.store.get("changesets", row["previous"])["candidate"]
@@ -1130,9 +1131,9 @@ class Delivery:
         )
         from homebrew_harness.services.maintenance_spec import within
 
+        root = Path(self.runtime.spec.workspace)
         with self.runtime.lock:
-            active = self.runtime.store.next_work(self.ms.id)
-            if active and active["state"] == "in_progress":
+            if workspace_in_use(self.runtime, root):
                 return False
             with self.ms.db.connection() as conn:
                 pending = [
@@ -1146,7 +1147,6 @@ class Delivery:
                 return True
             self.preparing = True
         try:
-            root = Path(self.runtime.spec.workspace)
             for work in pending:
                 row = self.store.get(
                     "changesets", work["workspace_sync"]["changeset_id"]

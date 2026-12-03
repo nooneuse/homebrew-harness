@@ -104,10 +104,11 @@ class FlowTests(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         )
 
-    def start(self, *, operations=None, maintenance=None, **delivery):
+    def start(self, *, operations=None, maintenance=None, workspace_mode="shared", run_defaults=None, **delivery):
         spec = ServiceSpec(
             str(self.workspace),
             profile="repository_maintenance",
+            workspace_mode=workspace_mode,
             run_defaults={
                 "total_seconds": 60,
                 "request_seconds": 5,
@@ -115,6 +116,7 @@ class FlowTests(unittest.TestCase):
                 "write_paths": ["src"],
                 "tools": ["read_file", "write_file"],
                 "shutdown_seconds": 3,
+                **(run_defaults or {}),
             },
             maintenance={
                 "scopes": {

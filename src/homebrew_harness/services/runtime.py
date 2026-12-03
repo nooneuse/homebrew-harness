@@ -15,6 +15,7 @@ from homebrew_harness.runtime.runtime_control import Workers, Shutdown
 from .control import ControlServer
 from .protocol import validate_method, MAINTENANCE_COMMANDS, MAINTENANCE_QUERIES
 from .spec import ServiceSpec, runtime_binding, fingerprint, request_key
+from .work_workspaces import is_owned_workspace, prepare_work_workspace
 
 
 def saved_config(values):
@@ -419,13 +420,9 @@ class ServiceRuntime:
 
     def child_for(self, work):
         workspace = Path(work.get("run_workspace") or self.spec.workspace)
+        if workspace != Path(self.spec.workspace) and not is_owned_workspace(self.store.root, workspace):
+            raise ValueError("Run workspace is outside its owner or is missing.")
         if str(workspace) not in self.children:
-            if not workspace.resolve().is_relative_to(
-                self.store.root / ".harness/delivery/repairs"
-            ):
-                raise ValueError(
-                    "Run workspace is outside the declared delivery owner."
-                )
             from homebrew_harness.api.core import Harness
 
             self.children[str(workspace)] = Harness(
@@ -532,12 +529,16 @@ class ServiceRuntime:
                     error="authority_required",
                 )
                 return
-        child = self.child_for(work)
         if not work["run_id"]:
-            if self.audit_preparing:
+            fresh_isolated = self.spec.workspace_mode == "isolated" and not work.get("run_workspace")
+            uses_shared = not fresh_isolated and Path(
+                work.get("run_workspace") or self.spec.workspace
+            ) == Path(self.spec.workspace)
+            if uses_shared and self.audit_preparing:
                 return
             if (
-                self.maintenance
+                uses_shared
+                and self.maintenance
                 and self.maintenance.delivery
                 and self.maintenance.delivery.has_pending_sync()
             ):
@@ -552,9 +553,12 @@ class ServiceRuntime:
                 raise ValueError(
                     "Installed service runtime changed; restart with its pinned version."
                 )
+            if self.maintenance and self.maintenance.delivery and self.maintenance.delivery.preparing:
+                return
+            if fresh_isolated:
+                work = prepare_work_workspace(self, work)
+            child = self.child_for(work)
             if self.maintenance and self.maintenance.delivery:
-                if self.maintenance.delivery.preparing:
-                    return
                 work = self.maintenance.delivery.baseline(work, child)
             if self.maintenance:
                 from .requirements import install
@@ -600,6 +604,8 @@ class ServiceRuntime:
                 },
                 error=None,
             )
+        else:
+            child = self.child_for(work)
         handle = self._handle(work)
         state = child.run_store.get(handle.id)
         self.store.update(self.header, active_work=work["id"], active_run=handle.id)
@@ -724,7 +730,7 @@ class ServiceRuntime:
             from .work_progress import view
 
             work["progress"] = view(self, self.store.work(identity, self.id))
-        if work["run_id"]:
+        if work["run_id"] and work.get("run_workspace") not in work.get("retired_workspaces", ()):
             work = {
                 **work,
                 "execution": self.child_for(work)
@@ -741,7 +747,7 @@ class ServiceRuntime:
             else self.store.next_work(self.id)
         )
         pending = self.maintenance.requests(work_id) if self.maintenance else []
-        if not work or not work["run_id"]:
+        if not work or not work["run_id"] or work.get("run_workspace") in work.get("retired_workspaces", ()):
             return pending
         return pending + [
             r.data()

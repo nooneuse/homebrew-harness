@@ -5,7 +5,9 @@ from homebrew_harness.runtime.errors import failure_fields
 import json
 import threading
 import time
+from pathlib import Path
 
+from homebrew_harness.services.work_workspaces import workspace_in_use
 from homebrew_harness.execution.execution_control import control_scope, check, acquired
 from homebrew_harness.execution.model_gateway import Deadline
 from homebrew_harness.services.protocol import fingerprint, request_key
@@ -145,13 +147,10 @@ class Operations:
         }
 
     def claim(self):
-        active = self.store.next_work(self.runtime.id)
         with self.store.db.write() as conn:
             meta = self.store.guard(conn, self.runtime.header)
-            busy = bool(
-                active
-                and active["state"] == "in_progress"
-                and meta.get("operations_phase", "active") == "active"
+            busy = meta.get("operations_phase", "active") == "active" and workspace_in_use(
+                self.runtime, Path(self.runtime.spec.workspace), connection=conn
             )
             raw = conn.execute(
                 "SELECT value FROM records WHERE section='service_operations' AND owner=? "

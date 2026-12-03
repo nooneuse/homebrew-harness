@@ -9,7 +9,9 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from homebrew_harness.execution.execution_control import check
+from homebrew_harness.execution.source_snapshot import snapshot
 from homebrew_harness.security.safe_files import SafeFile, canonical_root
+from homebrew_harness.services.work_workspaces import is_isolated_workspace
 from homebrew_harness.storage.durable_runtime import DurableStore
 from homebrew_harness.storage.storage_admin import maintenance
 from .retention import roots, business_fingerprint, refresh
@@ -125,12 +127,13 @@ def _create(manager, row):
         "files": {},
     }
     total = 0
-    bound_roots = roots(manager)
+    bound_roots = {
+        name: root for name, root in roots(manager).items()
+        if DurableStore(root).backend().exists()
+    }
     for name, root in bound_roots.items():
         check()
         db = DurableStore(root).backend()
-        if not db.exists():
-            continue
         manifest["roots"][name] = str(root)
         target = stage / name / "database.sqlite3"
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -152,6 +155,19 @@ def _create(manager, row):
             for label, p in bound_roots.items()
             if label != name and p.is_relative_to(root)
         ]
+        if is_isolated_workspace(manager.store.root, root):
+            # The private checkout is owned by this service, unlike the primary
+            # workspace. Preserve its draft and gitdir pointer with the Run DB.
+            files = snapshot(
+                root, max_bytes=manager.spec["max_backup_bytes"] - total,
+                max_files=manager.spec["max_backup_files"] - len(manifest["files"]),
+                skip_symlinks=True,
+            )
+            references = list(files)
+            if os.path.lexists(root / ".git"):
+                references.append(".git")
+            for reference in references:
+                total = capture(manager, manifest, stage, name, root, reference, total)
         for folder in (".harness", ".memory"):
             directory = root / folder
             if not directory.exists():
@@ -178,18 +194,7 @@ def _create(manager, row):
                     if file.endswith(".lock"):
                         continue
                     reference = (relative / file).as_posix()
-                    with SafeFile(root, reference) as source:
-                        raw, version, mode = source.snapshot(
-                            max_bytes=manager.spec["max_backup_bytes"] - total
-                        )
-                        if (
-                            raw is None
-                            or source.snapshot(max_bytes=len(raw))[1] != version
-                        ):
-                            raise ValueError("Backup input changed during capture.")
-                    member = name + "/attachments/" + reference
-                    total = register(manager, manifest, member, raw, mode, total)
-                    write(stage, member, raw, mode)
+                    total = capture(manager, manifest, stage, name, root, reference, total)
     if business_fingerprint(manager) != business:
         raise ValueError("Service state changed during backup.")
     write(stage, "manifest.json", json.dumps(manifest, sort_keys=True).encode())
@@ -198,6 +203,17 @@ def _create(manager, row):
         raise ValueError("Backup target appeared before publication.")
     os.rename(stage, final)
     return summary(row["id"], manifest)
+
+
+def capture(manager, manifest, stage, name, root, reference, total):
+    with SafeFile(root, reference) as source:
+        raw, version, mode = source.snapshot(max_bytes=manager.spec["max_backup_bytes"] - total)
+        if raw is None or source.snapshot(max_bytes=len(raw))[1] != version:
+            raise ValueError("Backup input changed during capture.")
+    member = name + "/attachments/" + reference
+    total = register(manager, manifest, member, raw, mode, total)
+    write(stage, member, raw, mode)
+    return total
 
 
 def register(manager, manifest, name, raw, mode, total):

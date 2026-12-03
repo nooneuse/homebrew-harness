@@ -145,6 +145,8 @@ class WorkExecutions:
             location = work.get("run_locations", {}).get(run_id)
             if not location and run_id != work.get("run_id"):
                 continue
+            if (location or work.get("run_workspace")) in work.get("retired_workspaces", ()):
+                continue
             host = self.runtime.child_for(
                 {**work, **({"run_workspace": location} if location else {})}
             )

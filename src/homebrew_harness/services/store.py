@@ -367,12 +367,14 @@ class ServiceStore:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def update_work(self, header, identity, *, clear_result=False, **changes):
+    def update_work(self, header, identity, *, clear_result=False, expected_revision=None, **changes):
         with self.db.write() as conn:
             self.guard(conn, header)
             work = self.db._get(conn, "service_work", identity)
             if not work or work["service_id"] != header["id"]:
                 raise ValueError("Work item belongs to another service.")
+            if expected_revision is not None and work["revision"] != expected_revision:
+                raise ValueError("Work changed during workspace preparation; retry with the current Work.")
             value = {**work, **changes}
             if clear_result:
                 value.pop("result", None)
