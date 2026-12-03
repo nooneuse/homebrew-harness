@@ -16,6 +16,7 @@ EXACT_TOKEN = re.compile(r"([^:]+):([0-9]+)")
 _REPLAY_SECTION = "service_inbox_decisions"
 
 MAX_ITEMS = 100
+DETAILED_REQUESTS_FRAME_ERROR = "Detailed requests cannot fit in the control frame; use the inbox."
 QUESTIONS = {"attention", "work_information", "discussion_information", "delivery_information"}
 TITLES = {
     "attention": "Run needs an answer",
@@ -56,7 +57,7 @@ def bounded_requests(service_id, requests):
         selected.append(request)
         remaining -= size
     if capacity < 0 or (requests and not selected):
-        raise ValueError("Detailed requests cannot fit in the control frame; use the inbox.")
+        raise ValueError(DETAILED_REQUESTS_FRAME_ERROR)
     return selected
 
 
@@ -353,12 +354,29 @@ def _decision_receipt(command):
     return {k: command[k] for k in ("service_id", "method", "payload", "result", "checkpoint")}
 
 
-def _compact_decision_result(result):
+def compact_decision_result(result):
     return {
         **result,
         "results": {identity: {"state": item["state"]} for identity, item in result["results"].items()},
         "details_omitted": True,
     }
+
+
+def fit_batch_decision_result(service_id, result, *, storing=False):
+    """Fit a direct batch reply, keeping all per-item states even if details are omitted."""
+    budget = current_limits().control_frame_bytes
+
+    def fits(value):
+        return _response_size(service_id, redact(value) if storing else value) <= budget
+
+    if fits(result):
+        return result
+    compact = compact_decision_result(result)
+    if fits(compact):
+        return compact
+    raise ValueError(
+        "Batch decision receipt cannot fit in the control frame; use a smaller batch or a shorter request ID."
+    )
 
 
 def fit_decision_receipt(service_id, receipt, *, storing=False):
@@ -371,7 +389,7 @@ def fit_decision_receipt(service_id, receipt, *, storing=False):
 
     if fits(receipt):
         return receipt
-    compact = {**receipt, "result": _compact_decision_result(receipt["result"])}
+    compact = {**receipt, "result": compact_decision_result(receipt["result"])}
     if fits(compact):
         return compact
     raise ValueError("Inbox decision receipt cannot fit in the control frame.")
@@ -380,7 +398,7 @@ def fit_decision_receipt(service_id, receipt, *, storing=False):
 def _check_decision_capacity(service_id, command, frozen, request_id):
     # Reserve room for every ID and the longest per-item state, even if some
     # outcomes are unknown. If that projection cannot fit, accept no decisions.
-    result = _compact_decision_result({
+    result = compact_decision_result({
         "batch_id": frozen["batch_id"],
         "results": {d["id"]: {"state": "confirmed"} for d in frozen["resolved_decisions"]},
         "complete": False,

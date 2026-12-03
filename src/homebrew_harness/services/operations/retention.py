@@ -494,7 +494,7 @@ def candidate_plan(manager, pins):
     return result
 
 
-def retire_candidate(manager, row, item):
+def retire_candidate(manager, row, item, completed):
     source = manager.store.root / item["path"]
     target_ref = (
         ".harness/service_operations/quarantine/" + row["id"] + "/" + item["id"]
@@ -537,11 +537,24 @@ def retire_candidate(manager, row, item):
             if item["index"] is None
             else candidate[item["field"]][item["index"]]
         )
-        artifact.update(artifacts_retired=True)
-        artifact.pop("files", None)
-        candidate.pop("primary_expected", None)
-        candidate["revision"] += 1
-        manager.store.db._put(conn, "service_changesets", item["record_id"], candidate)
+        if not artifact.get("artifacts_retired"):
+            artifact.update(artifacts_retired=True)
+            artifact.pop("files", None)
+            candidate.pop("primary_expected", None)
+            candidate["revision"] += 1
+            manager.store.db._put(conn, "service_changesets", item["record_id"], candidate)
+        # The retired marker changes the business fingerprint. Advance the
+        # operation in the same commit, so replay never sees a stale preview
+        # due to its own candidate retirement.
+        saved = manager.store.db._get(conn, "service_operations", row["id"])
+        saved.update(
+            revision=saved["revision"] + 1,
+            progress={
+                "completed": {**completed, "candidate:" + item["id"]: {"retired": True}},
+                "business": fingerprint(_business_fingerprints(manager, connection=conn)),
+            },
+        )
+        manager.put(conn, saved)
 
 
 def preview(manager):
@@ -633,12 +646,8 @@ def perform(manager, row):
         if name in result:
             continue
         _require_parked(manager)
-        retire_candidate(manager, row, item)
+        retire_candidate(manager, row, item, result)
         result[name] = {"retired": True}
-        manager.update(
-            row,
-            progress={"completed": result, "business": business_fingerprint(manager)},
-        )
     for item in workspaces:
         name = "workspace:" + item["id"]
         if name in result:

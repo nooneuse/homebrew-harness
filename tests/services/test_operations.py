@@ -7,12 +7,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 from homebrew_harness import RemoteService
 from homebrew_harness.contracts import SDKError
+from homebrew_harness.services import work_actions
 from homebrew_harness.services.maintenance import Maintenance
-from homebrew_harness.services.operations import retention
+from homebrew_harness.services.operations import backup, retention
 from tests.services import test_runtime as fixture
 from tests.runtime.test_interaction import eventually
 from tests.support.clients import reply
@@ -31,6 +33,15 @@ class OperationTests(unittest.TestCase):
             return current if current["state"] == "completed" else None
 
         return eventually(done, 15)
+
+    def wait_blocked(self, service, row, detail):
+        def blocked():
+            current = service.operation(row["id"])
+            if current["state"] == "completed":
+                raise AssertionError(current)
+            return current if current["state"] == "blocked" else None
+
+        self.assertIn(detail, eventually(blocked, 15)["error_detail"])
 
     def test_idle_health_makes_no_model_calls_and_park_keeps_http(self):
         host, model = self.host([])
@@ -150,6 +161,40 @@ class OperationTests(unittest.TestCase):
             service.backup()
         self.assertFalse(service.operations()["items"])
 
+    def test_continuation_rejects_symlinked_private_draft_before_reading_source(self):
+        outside = self.base / "outside"
+        checkout = outside / "workspace"
+        checkout.mkdir(parents=True)
+        (checkout / "draft.txt").write_text("not owned by the service")
+        link = self.control / ".harness/delivery/repairs/fixture"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(outside, target_is_directory=True)
+        work = {
+            "id": "work_fixture", "run_workspace": str(link / "workspace"),
+            "run_id": None, "pause_requested": True, "revision": 3,
+            "run_spec": {"snapshot_limits": {"max_files": 10, "max_bytes": 1024}},
+        }
+        git = Mock()
+        git.head.return_value = None
+        maintenance_store = MagicMock()
+        maintenance_store.valid_authority.return_value = True
+        connection = maintenance_store.db.connection.return_value.__enter__.return_value
+        connection.execute.return_value.fetchall.return_value = []
+        maintenance_store.store.runtime.get.return_value = None
+        runtime = SimpleNamespace(
+            id="service_fixture",
+            spec=SimpleNamespace(workspace=str(self.workspace)),
+            store=SimpleNamespace(root=self.control, runtime=Mock(), work=Mock(return_value=work)),
+            maintenance=SimpleNamespace(store=maintenance_store, delivery=SimpleNamespace(git=git)),
+        )
+        runtime.store.runtime.get.return_value = None
+        action = {"mode": "fork", "source_ref": "draft:" + work["id"], "reason": "Continue"}
+
+        with self.assertRaisesRegex(ValueError, "workspace is outside its owner"):
+            work_actions.perform(runtime, work["id"], action, work["revision"], "fork-draft")
+        self.assertEqual(git.mock_calls, [])
+        self.assertFalse((checkout / ".harness").exists())
+
     def parked_isolated_work(self, **operations):
         host, _ = self.host([reply("Done")])
         service = host.services.start(self.spec(
@@ -214,6 +259,44 @@ class OperationTests(unittest.TestCase):
         self.assertFalse((repair / ".git/stale").exists())
         self.assertTrue((repair / ".env").exists())
         self.assertEqual((self.workspace / "draft.txt").read_text(), "new primary draft")
+
+    def test_restore_read_failure_leaves_private_draft_files_intact(self):
+        folder = self.base / "backups"
+        folder.mkdir(mode=0o700)
+        service, _, isolated = self.parked_isolated_work(backup_directory=str(folder))
+        draft = isolated / "draft.txt"
+        draft.write_text("saved draft")
+        replacement = isolated / "replacement.txt"
+        replacement.write_text("saved replacement")
+        saved = self.wait_operation(service, service.backup())
+        renamed = isolated / "renamed.txt"
+        draft.rename(renamed)
+        replacement.write_text("new replacement")
+        read_member = backup.read
+        reads = 0
+
+        def fail_after_verification(root, member, limit):
+            nonlocal reads
+            if member.endswith("/attachments/replacement.txt"):
+                reads += 1
+                if reads == 2:
+                    raise ValueError("Backup member could not be read after verification.")
+            return read_member(root, member, limit)
+
+        with patch.object(backup, "read", side_effect=fail_after_verification):
+            row = service.restore_backup(saved["id"])
+            self.wait_blocked(service, row, "could not be read after verification")
+        self.assertEqual(renamed.read_text(), "saved draft")
+        self.assertFalse(draft.exists())
+        self.assertEqual(replacement.read_text(), "new replacement")
+
+        oversized = b"X" * 4_000_001
+        replacement.write_bytes(oversized)
+        retried = service.retry_operation(row["id"])
+        self.wait_blocked(service, retried, "snapshot exceeds the host size limit")
+        self.assertEqual(renamed.read_text(), "saved draft")
+        self.assertFalse(draft.exists())
+        self.assertEqual(replacement.read_bytes(), oversized)
 
     def test_retention_apply_rejects_a_preview_after_unpark(self):
         service, _, _ = self.parked_isolated_work()
@@ -296,3 +379,39 @@ class OperationTests(unittest.TestCase):
         done = self.wait_operation(service, service.retry_operation(row["id"]))
         self.assertEqual(done["result"][key], {"retired": True})
         self.assertEqual(service.store.work(identity)["revision"], marked["revision"])
+
+    def test_candidate_retirement_replays_after_committing_artifacts_retired(self):
+        service, identity, _ = self.parked_isolated_work(candidate_retention_days=1)
+        service.store.update_work(service.runtime.header, identity, state="failed")
+        record_id = "changeset_fixture"
+        candidate = self.control / ".harness/delivery/candidates" / record_id / "1/workspace"
+        candidate.mkdir(parents=True)
+        (candidate / "draft.txt").write_text("retired draft")
+        changeset = {
+            "id": record_id, "work_id": identity, "state": "failed", "revision": 3,
+            "created_at": time.time() - 2 * 86400, "attempts": 1,
+            "candidate": {"workspace": str(candidate), "commit": "head", "files": {}},
+            "checkpoint": "service:" + service.id,
+        }
+        with service.store.db.write() as conn:
+            service.store.db._put(conn, "service_changesets", record_id, changeset)
+        plan = self.wait_operation(service, service.retention_preview())
+        self.assertEqual([item["id"] for item in plan["result"]["candidates"]], [record_id])
+        retire = retention.retire_candidate
+
+        def interrupt_after_retiring(*args, **kwargs):
+            retire(*args, **kwargs)
+            raise ValueError("Interrupted after candidate retirement commit.")
+
+        with patch.object(retention, "retire_candidate", side_effect=interrupt_after_retiring):
+            row = service.retention_apply(plan["id"])
+            self.wait_blocked(service, row, "after candidate retirement commit")
+        self.assertFalse(candidate.parent.exists())
+        marked = service.store.runtime.get("service_changesets", record_id)
+        self.assertTrue(marked["candidate"]["artifacts_retired"])
+        self.assertNotIn("files", marked["candidate"])
+        self.assertEqual(marked["revision"], changeset["revision"] + 1)
+
+        done = self.wait_operation(service, service.retry_operation(row["id"]))
+        self.assertEqual(done["result"]["candidate:" + record_id], {"retired": True})
+        self.assertEqual(service.store.runtime.get("service_changesets", record_id), marked)

@@ -13,7 +13,7 @@ from homebrew_harness.cli import main
 from homebrew_harness.contracts import SDKError
 from homebrew_harness.runtime.limits import current_limits
 from homebrew_harness.services.cli import attach
-from homebrew_harness.services.protocol import fingerprint
+from homebrew_harness.services.protocol import fingerprint, request_key
 from tests.runtime.test_interaction import eventually
 from tests.services import test_maintenance as fixture
 
@@ -341,11 +341,11 @@ class InboxTests(unittest.TestCase):
         with self.assertRaisesRegex(SDKError, "Run workspace is outside its owner or is missing"):
             work.snapshot()
 
-    def test_multi_run_inbox_frames_preserve_exact_refs_and_replay(self):
-        self.set_frame_limit(2048)
+    def start_isolated_inbox_service(self, max_concurrent_works=2, *, total_seconds=120):
         service = self.host.services.start(ServiceSpec(
-            str(self.workspace), profile="repository_maintenance", workspace_mode="isolated", max_concurrent_works=2,
-            run_defaults={"total_seconds": 120, "request_seconds": 15, "episode_model_calls": 4},
+            str(self.workspace), profile="repository_maintenance", workspace_mode="isolated",
+            max_concurrent_works=max_concurrent_works,
+            run_defaults={"total_seconds": total_seconds, "request_seconds": 15, "episode_model_calls": 4},
             maintenance={
                 "scopes": {"code": {"write_paths": ["src"], "tools": ["read_file"], "allow_tests": []}},
                 "auto_categories": ["bug"],
@@ -353,6 +353,11 @@ class InboxTests(unittest.TestCase):
             },
         ))
         self.addCleanup(lambda: (service.close(), self.assertTrue(service.wait_closed(25))))
+        return service
+
+    def test_multi_run_inbox_frames_preserve_exact_refs_and_replay(self):
+        self.set_frame_limit(2048)
+        service = self.start_isolated_inbox_service()
 
         def settled(work):
             view = work.snapshot()
@@ -391,6 +396,120 @@ class InboxTests(unittest.TestCase):
             self.assertEqual(result["results"], {ref["id"]: {"state": "confirmed"} for ref in refs})
             self.assertEqual(remote.receipt(options["request_id"])["result"], result)
             self.assertEqual(remote.decide_inbox(actions, **options), result)
+
+    def test_cli_finds_hidden_native_refs_and_replays_bounded_batch_answers(self):
+        self.set_frame_limit(5000)
+        # All three questions must stay pending while the later Runs start and
+        # the CLI opens separate control connections.
+        service = self.start_isolated_inbox_service(max_concurrent_works=3, total_seconds=600)
+        prefix = ["service", "--cwd", str(self.control)]
+        with RemoteService.from_root(self.control, control=True) as remote:
+            works, refs = [], []
+            for number in range(3):
+                self.peer.native_attention = f"Which variant for Work {number}? " + "x" * 2500
+                work = service.work.submit(f"Ask about Work {number}")
+                eventually(lambda: (view := work.snapshot()).state == "waiting" and not view.execution_pending, 30)
+                request, = remote.requests(work.id)
+                works.append(work)
+                refs.append(request.ref)
+
+            first, second, third = refs
+            self.assertEqual([r.ref for r in remote.requests()], [first])
+            self.assertEqual([item["ref"]["id"] for item in remote.inbox()["items"]], [ref.id for ref in refs])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([
+                    *prefix, "batch", service.id, "create", "--ids", first.id, second.id,
+                ]), 0)
+            batch = json.loads(output.getvalue())
+            self.assertEqual(batch["items"], [first.data(), second.data()])
+
+            answer = [*prefix, "answer", service.id, third.id, str(third.revision), "Use variant C",
+                      "--decision-id", "exact-native-answer"]
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(main([*answer, "--work-id", works[0].id]), 1)
+            self.assertIn("Request revision is stale", error.getvalue())
+
+            # A scoped detailed list may fail altogether when its only item
+            # cannot fit. Keep enough wire space to inspect the answer itself.
+            limits = SimpleNamespace(control_frame_bytes=2048)
+            with patch("homebrew_harness.services.inbox.current_limits", return_value=limits):
+                with self.assertRaisesRegex(SDKError, "Detailed requests cannot fit"):
+                    remote.requests(works[2].id)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(main([*answer, "--work-id", works[2].id]), 0)
+            exact = json.loads(output.getvalue())
+            self.assertEqual(exact["state"], "answered")
+            self.assertEqual(exact, remote.decide(third, "answer", text="Use variant C", decision_id="exact-native-answer"))
+
+            decisions = [
+                {"id": ref.id, "decision": "answer", "text": f"Use variant {variant}"}
+                for ref, variant in ((first, "A"), (second, "B"))
+            ]
+            options = {"request_id": "bounded-batch-answer"}
+            result = remote.decide_batch(batch["id"], decisions, **options)
+            self.assertTrue(result["complete"])
+            self.assertTrue(result["details_omitted"])
+            self.assertEqual(result["results"], {ref.id: {"state": "confirmed"} for ref in (first, second)})
+            key = request_key("batch-decision", service.id, options["request_id"])
+            stored = service.store.db.get("service_batch_decisions", key)
+            self.assertEqual(stored["results"], result["results"])
+            self.assertEqual(remote.decide_batch(batch["id"], decisions, **options), result)
+            for work, decision in zip(works, decisions):
+                child = service.runtime.child_for(service.store.work(work.id))
+                saved = child.run_store.runtime.get("run_requests", decision["id"])
+                self.assertEqual(saved["state"], "answered")
+                self.assertEqual(saved["decision"]["answer"], decision["text"])
+
+    def test_cli_batch_create_pages_and_rejects_missing_ids(self):
+        service = self.start(auto=False)
+        service.pause("all")
+        first, second, third = [self.seed(service, f"Plan {number}") for number in range(3)]
+        ids = [request["id"] for request in (first, second, third)]
+        prefix = ["service", "--cwd", str(self.control)]
+        create = [*prefix, "batch", service.id, "create", "--request-id", "all-selected"]
+        inbox = RemoteService.inbox
+
+        def two_item_inbox(remote, **values):
+            return inbox(remote, limit=2, **values)
+
+        # Exercise the compact inbox fallback for the second ID and raw page
+        # traversal for the third, which is outside both initial views.
+        limits = SimpleNamespace(control_frame_bytes=16390)
+        with patch("homebrew_harness.services.request_views.current_limits", return_value=limits), \
+                patch.object(RemoteService, "inbox", two_item_inbox):
+            self.assertEqual([r.ref.id for r in service.requests()], ids[:1])
+            with RemoteService.from_root(self.control) as remote:
+                self.assertEqual([item["ref"]["id"] for item in remote.inbox()["items"]], ids[:2])
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(main([*create, "--ids", first["id"], "not-present"]), 1)
+            self.assertIn("No current request matches --ids: not-present", error.getvalue())
+            self.assertEqual(service.records("batches")["items"], [])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*create, "--ids", *ids]), 0)
+            self.assertEqual([ref["id"] for ref in json.loads(output.getvalue())["items"]], ids)
+            approve = [*prefix, "approve", service.id, third["id"]]
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(main([*approve, str(third["revision"] + 1)]), 1)
+            self.assertIn("Request revision is stale", error.getvalue())
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*approve, str(third["revision"])]), 0)
+            self.assertEqual(json.loads(output.getvalue())["state"], "approved")
+
+    def test_batch_rejects_unframeable_receipt_before_applying_decisions(self):
+        self.set_frame_limit(1024)
+        service = self.start(auto=False)
+        service.pause("all")
+        requests = [self.seed(service, f"Stay pending {number}") for number in range(3)]
+        batch = service.batch([service.requests(request["work_id"])[0] for request in requests])
+        decisions = [{"id": request["id"], "decision": "approve"} for request in requests]
+        request_id = "界" * 250
+        with self.assertRaisesRegex(SDKError, "Batch decision receipt cannot fit in the control frame"):
+            service.decide_batch(batch["id"], decisions, request_id=request_id)
+        key = request_key("batch-decision", service.id, request_id)
+        store = service.runtime.maintenance.store
+        self.assertIsNone(store.db.get("service_batch_decisions", key))
+        for request in requests:
+            self.assertEqual(store.get("decisions", request["id"]), request)
 
     def test_later_service_page_is_available_for_batch_creation(self):
         service = self.start(auto=False)

@@ -1,10 +1,11 @@
-from homebrew_harness.runtime.limits import current_limits
 """Frozen request groups; decisions remain per-item and independently replayable."""
 
 import time
 from contextlib import nullcontext
 
 from homebrew_harness.contracts import StaleReference
+from homebrew_harness.runtime.limits import current_limits
+from homebrew_harness.services.inbox import compact_decision_result, fit_batch_decision_result
 from homebrew_harness.services.maintenance_spec import text
 from homebrew_harness.services.protocol import request_key, fingerprint
 from homebrew_harness.services.request_views import project
@@ -113,6 +114,26 @@ class DecisionBatches:
             raise ValueError("Batch membership revision changed.")
         key = request_key("batch-decision", self.runtime.id, request_id)
         signature = fingerprint([identity, revision, decisions])
+
+        def reply(receipt):
+            results = receipt["results"]
+            result = {
+                "batch_id": receipt["batch_id"],
+                "results": results,
+                "complete": len(results) == len(decisions),
+                "request_id": receipt["request_id"],
+            }
+            return compact_decision_result(result) if receipt.get("details_omitted") else result
+
+        def save(conn, receipt):
+            result = fit_batch_decision_result(self.runtime.id, reply(receipt), storing=True)
+            # Persist compaction so later items and replays cannot grow the
+            # receipt again. Detailed decisions remain in the child records.
+            if result.get("details_omitted"):
+                receipt["results"] = result["results"]
+                receipt["details_omitted"] = True
+            self.ms.db._put(conn, "service_batch_decisions", key, receipt)
+
         with self.ms.db.write() as conn:
             self.runtime.store.guard(conn, self.runtime.header)
             prior = self.ms.db._get(conn, "service_batch_decisions", key)
@@ -125,7 +146,17 @@ class DecisionBatches:
                 "hashed_child_keys": True,
                 "checkpoint": "service:" + self.runtime.id,
             }
-            self.ms.db._put(conn, "service_batch_decisions", key, receipt)
+            receipt.setdefault("request_id", request_id)
+            # Reserve a compact response for every decision before accepting
+            # any child operation. Use the longest state and completion flag.
+            largest_compact = reply({
+                **receipt,
+                "results": {d["id"]: {"state": "confirmed"} for d in decisions},
+                "details_omitted": True,
+            })
+            largest_compact["complete"] = False
+            fit_batch_decision_result(self.runtime.id, largest_compact, storing=True)
+            save(conn, receipt)
         for decision in decisions:
             if (
                 decision["id"] in receipt["results"]
@@ -183,11 +214,12 @@ class DecisionBatches:
                 }
             with self.ms.db.write() as conn:
                 self.runtime.store.guard(conn, self.runtime.header)
-                receipt["results"][decision["id"]] = item
-                self.ms.db._put(conn, "service_batch_decisions", key, receipt)
-        return {
-            "batch_id": identity,
-            "results": receipt["results"],
-            "complete": len(receipt["results"]) == len(decisions),
-            "request_id": request_id,
-        }
+                # Another replay may have already recorded this child or
+                # compacted the receipt. Never overwrite that progress.
+                receipt = self.ms.db._get(conn, "service_batch_decisions", key)
+                recorded = receipt["results"].get(decision["id"])
+                if recorded is None or recorded["state"] == "unknown":
+                    receipt["results"][decision["id"]] = item
+                    save(conn, receipt)
+        saved = self.ms.db.get("service_batch_decisions", key)
+        return fit_batch_decision_result(self.runtime.id, reply(saved))

@@ -179,6 +179,7 @@ class Delivery:
         return self.runtime.store.update_work(
             self.runtime.header,
             work["id"],
+            expected_revision=work["revision"],
             baseline={"files": files, "head": head},
         )
 
@@ -1138,8 +1139,6 @@ class Delivery:
 
         root = Path(self.runtime.spec.workspace)
         with self.runtime.lock:
-            if workspace_in_use(self.runtime, root):
-                return False
             with self.ms.db.connection() as conn:
                 pending = [
                     json.loads(r[0])
@@ -1148,8 +1147,22 @@ class Delivery:
                         ("service:" + self.ms.id,),
                     )
                 ]
+            isolated = self.runtime.spec.workspace_mode == "isolated"
+            stale = {work["id"] for work in pending if isolated or work.get("isolated_workspace")}
+            if stale:
+                with self.ms.db.write() as conn:
+                    self.runtime.store.guard(conn, self.runtime.header)
+                    for identity in stale:
+                        work = self.ms.db._get(conn, "service_work", identity)
+                        if (work.get("workspace_sync") or {}).get("state") in {"pending", "conflict"}:
+                            work.pop("workspace_sync")
+                            work["revision"] += 1
+                            self.ms.db._put(conn, "service_work", identity, work)
+                pending = [work for work in pending if work["id"] not in stale]
             if not pending:
                 return True
+            if workspace_in_use(self.runtime, root):
+                return False
             self.preparing = True
         try:
             for work in pending:

@@ -306,6 +306,90 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(row["error"], "authority_required")
             self.assertTrue(any(request.kind == "work_authority" for request in work.requests()))
 
+    def test_authority_expiring_during_native_prepare_prevents_run_acceptance(self):
+        from homebrew_harness.api.runs import Runs
+
+        proposal = {"disposition": "accept", "category": "bug", "scope": "code",
+                    "reason": "Fixture defect", "plan": "Edit src/value.txt", "priority": 10}
+        host, _ = self.host([tool("service_propose", {"proposal": json.dumps(proposal)}), reply("Recorded")])
+        service = self.start(host, profile="repository_maintenance", maintenance={
+            "auto_categories": ["bug"], "report_seconds": 3600, "authority_seconds": 120,
+            "scopes": {"code": {"write_paths": ["src"], "tools": ["write_file"]}},
+        })
+        runtime = service.runtime
+        store = runtime.maintenance.store
+        valid = store.valid_authority
+        prepare = Runs.prepare
+        expired = threading.Event()
+        prompt = "Expire authority during native preflight"
+
+        def preflight(runs, spec):
+            if not spec.prompt.startswith(prompt):
+                return prepare(runs, spec)
+            row = service.store.active_works(service.id)[0]
+            self.assertEqual(row["run_workspace"], str(runs.core.workdir))
+            self.assertIsNone(row["run_id"])
+            self.assertTrue(valid(row))
+            result = prepare(runs, spec)
+            expired.set()
+            return result
+
+        def authority(row):
+            if expired.is_set() and row.get("authority"):
+                row = {**row, "authority": {**row["authority"], "expires_at": time.time() - 1}}
+            return valid(row)
+
+        with patch.object(store, "valid_authority", side_effect=authority), \
+                patch.object(Runs, "prepare", autospec=True, side_effect=preflight):
+            work = service.work.submit(prompt)
+            self.wait_for_work(work, lambda: expired.is_set() and work.snapshot().state == "proposed")
+            row = service.store.work(work.id)
+            self.assertIsNone(row["run_id"])
+            self.assertEqual(row["error"], "authority_required")
+            child = runtime.child_for(row)
+            self.assertEqual(child.store.items("runs"), {})
+            self.assertEqual(child.store.items("api_submissions"), {})
+            self.assertTrue(any(r.kind == "work_authority" for r in work.requests()))
+
+    def test_resume_during_checkout_fills_the_only_execution_slot(self):
+        from homebrew_harness.api.runs import RunHandle
+
+        host, _ = self.host([tool("request_attention", ATTENTION), reply("Second completed")])
+        service = self.start(host, max_concurrent_works=1)
+        first = service.work.submit("Wait, then resume in the only slot")
+        run_id = self.pending_attention(first).ref.target.id
+        first.pause()
+        self.wait_for_work(first, lambda: first.snapshot().state == "paused" and not first.snapshot().execution_pending)
+
+        gate = Gate("second Work checkout", 30)
+        ensure_started = RunHandle._ensure_started
+
+        def prepare(runtime, work):
+            gate.hold()
+            return prepare_work_workspace(runtime, work)
+
+        def defer_supervision(handle):
+            # Leave the resumed Run queued so native supervision can't yield the
+            # execution slot again before the scheduler finishes this tick.
+            if handle.id != run_id:
+                return ensure_started(handle)
+
+        with patch("homebrew_harness.services.runtime.prepare_work_workspace", side_effect=prepare), \
+                patch.object(RunHandle, "_ensure_started", autospec=True, side_effect=defer_supervision):
+            try:
+                second = service.work.submit("Start after the resumed Run yields its slot")
+                self.assertTrue(gate.entered.wait(20))
+                first.resume()
+                self.assertEqual(first.snapshot().state, "queued")
+            finally:
+                gate.release.set()
+            self.assert_queued_after_tick(service, second)
+            self.assertIsNotNone(service.store.work(second.id)["run_workspace"])
+
+        first.cancel()
+        self.wait_for_work(second)
+        self.assertEqual(second.result().text, "Second completed")
+
     def test_native_running_status_keeps_slot_after_pause_intent(self):
         host, model = self.host([])
         service = self.start(host, run_defaults={
@@ -398,6 +482,36 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(cancelled.snapshot().details["run_id"], cancel_id)
         self.assertEqual(cancelled.snapshot().details["native_execution"]["state"], "cancelled")
         self.assertEqual(paused.snapshot().details["run_id"], pause_id)
+
+    def test_work_resume_clears_unapplied_native_pause_after_recovery(self):
+        host, _ = self.host([tool("request_attention", ATTENTION)])
+        service = self.start(host)
+        work = service.work.submit("Wait through the saved pause intent")
+        self.pending_attention(work)
+        work.pause()
+        self.wait_for_work(work, lambda: work.snapshot().state == "paused" and not work.snapshot().execution_pending)
+        runtime = service.runtime
+        with runtime.tick_lock, runtime.lock:
+            row = service.store.work(work.id)
+            child = runtime.child_for(row)
+            run_id = row["run_id"]
+            self.assertTrue(runtime._handle(row).workers.wait(10))
+            # Recreate the crash boundary: native pause intent was saved, but
+            # the Run was still at its waiting checkpoint with no supervisor.
+            db = child.store.backend()
+            with db.write() as conn:
+                native = db._get(conn, "runs", run_id)
+                db._put(conn, "runs", run_id, {**native, "status": "waiting", "last_outcome": None})
+            self.assertEqual(child.store.get("run_controls", run_id)["action"], "pause")
+            handle = runtime._handle(row)
+
+            def check_control_before_supervision():
+                self.assertEqual(child.store.get("run_controls", run_id)["action"], "run")
+
+            with patch.object(handle, "_ensure_started", side_effect=check_control_before_supervision) as start:
+                work.resume(revision=row["revision"])
+                start.assert_called_once_with()
+            self.assertFalse(service.store.work(work.id)["pause_requested"])
 
     def test_drain_signals_other_runs_when_one_workspace_is_invalid(self):
         host, _ = self.host([tool("request_attention", ATTENTION), tool("request_attention", ATTENTION)])
@@ -690,6 +804,70 @@ class IsolatedDeliveryTests(unittest.TestCase):
     start = delivery_fixture.FlowTests.start
     pending_target = delivery_fixture.FlowTests.pending_target
     wait_operation = operations_fixture.OperationTests.wait_operation
+
+    def test_ready_work_forked_during_another_checkout_uses_the_new_workspace(self):
+        start = self.host.services.start
+        with patch.object(self.host.services, "start", side_effect=lambda spec: start(
+            replace(spec, max_concurrent_works=2),
+        )):
+            service = self.start(workspace_mode="isolated", auto_actions=[])
+        service.pause("execution")
+        first = service.work.submit("Prepare the first checkout", priority=100)
+        second = service.work.submit("Fork the second queued checkout")
+        runtime = service.runtime
+        for work in (first, second):
+            eventually(lambda: service.store.work(work.id)["state"] == "approved", 30)
+        with runtime.lock:
+            old = prepare_work_workspace(runtime, service.store.work(second.id))
+            # CI repair can leave a ready Work with a checkout but no baseline.
+            runtime.store.update_work(runtime.header, second.id, baseline=None)
+
+        gate = Gate("first Work checkout", 45)
+
+        def prepare(runtime, work):
+            if work["id"] == first.id:
+                gate.hold()
+            return prepare_work_workspace(runtime, work)
+
+        with patch("homebrew_harness.services.runtime.prepare_work_workspace", side_effect=prepare):
+            try:
+                service.resume()
+                self.assertTrue(gate.entered.wait(20))
+                second.pause()
+                fork = second.continue_from(
+                    {"mode": "fork", "source_ref": "draft:" + second.id,
+                     "reason": "Use a separate checkout for the continuation.", "start": True},
+                    revision=service.store.work(second.id)["revision"],
+                    execution={"mode": "one_shot"},
+                    request_id="fork-while-checkout-releases-lock",
+                )
+                self.assertNotEqual(fork["workspace"], old["run_workspace"])
+                self.assertIsNone(service.store.work(second.id)["run_id"])
+            finally:
+                gate.release.set()
+            run_id = eventually(lambda: service.store.work(second.id)["run_id"], 30)
+            row = service.store.work(second.id)
+            self.assertEqual(row["run_workspace"], fork["workspace"])
+            self.assertEqual(row["run_locations"][run_id], fork["workspace"])
+            self.assertEqual(runtime.child_for(row).run_store.get(run_id)["id"], run_id)
+            self.assertEqual(runtime.child_for(old).store.items("runs"), {})
+
+    def test_isolated_sync_clears_legacy_receipts_instead_of_writing_primary(self):
+        service = self.start(workspace_mode="isolated")
+        service.pause("all")
+        runtime = service.runtime
+        delivery = runtime.maintenance.delivery
+        primary = self.workspace / "src/value.txt"
+        with runtime.lock, patch.object(delivery.store, "get", wraps=delivery.store.get) as get:
+            for state in ("pending", "conflict"):
+                work = service.work.submit(f"Work with stale {state} sync receipt")
+                runtime.store.update_work(runtime.header, work.id, workspace_sync={
+                    "state": state, "changeset_id": "stale-receipt",
+                })
+                self.assertTrue(delivery.sync_pending())
+                self.assertNotIn("workspace_sync", service.store.work(work.id))
+            get.assert_not_called()
+        self.assertEqual(primary.read_text(), "0\n")
 
     def test_parallel_isolated_work_publishes_separate_candidates_and_prs(self):
         handler = self.peer.server.RequestHandlerClass

@@ -9,7 +9,7 @@ from homebrew_harness.security.safe_files import SafeFile
 from homebrew_harness.runs.spec import RunSpec
 from .protocol import request_key, fingerprint
 from .work_sources import WorkSources
-from .work_workspaces import REPAIR_ROOT
+from .work_workspaces import REPAIR_ROOT, is_owned_workspace
 
 
 def validate_action(value):
@@ -68,6 +68,14 @@ def perform(runtime, identity, action, revision, request_id):
         previous = runtime.child_for(work).run_store.get(work["run_id"])
         if not previous.get("cleanup_complete"):
             raise ValueError("Wait for current Run cleanup before changing source.")
+    elif work.get("run_workspace"):
+        # No Run lookup checked this draft's ancestry. Reject redirects before
+        # resolving its Git HEAD or freezing evidence in the draft workspace.
+        source_workspace = Path(work["run_workspace"])
+        if source_workspace != Path(runtime.spec.workspace) and not is_owned_workspace(
+            runtime.store.root, source_workspace
+        ):
+            raise ValueError("Run workspace is outside its owner or is missing.")
     if action["mode"] == "resume":
         if action.get("source_ref") and action["source_ref"] != "draft:" + identity:
             raise ValueError(

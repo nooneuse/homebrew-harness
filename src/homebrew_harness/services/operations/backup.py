@@ -42,9 +42,14 @@ def read(root, path, limit):
     return raw
 
 
+def replacement_limit(raw):
+    # SafeFile.publish rechecks the target with its default 64 MiB limit.
+    return min(max(len(raw), 4_000_000), 64 * 1024 * 1024)
+
+
 def write(root, path, raw, mode=0o600):
     with SafeFile(root, path, create_parents=True) as file:
-        file.publish(raw, file.snapshot(max_bytes=max(len(raw), 4_000_000))[1], mode)
+        file.publish(raw, file.snapshot(max_bytes=replacement_limit(raw))[1], mode)
 
 
 def verify(manager, path):
@@ -223,6 +228,17 @@ def nested_roots(root, locations):
     return [p for p in locations.values() if p != root and p.is_relative_to(root)]
 
 
+def in_workspace_inventory(parts):
+    return not sensitive_path(parts) and (
+        parts[0] == ".git"
+        or not (
+            any(part in _EXCLUDED for part in parts)
+            or host_managed_parts(parts)
+            or reserved_alias(parts)
+        )
+    )
+
+
 def workspace_entries(root, nested):
     """Walk the captured source namespace, never following a workspace symlink."""
     def fail(error):
@@ -240,14 +256,8 @@ def workspace_entries(root, nested):
                 raise ValueError("Workspace backup inventory exceeds its path limit.")
             path = parent / name
             reference = path.relative_to(root)
-            parts = reference.parts
-            git = parts[0] == ".git"
-            if (
-                sensitive_path(parts)
-                or (not git and (
-                    name in _EXCLUDED or host_managed_parts(parts) or reserved_alias(parts)
-                ))
-                or any(path.is_relative_to(p) for p in nested)
+            if not in_workspace_inventory(reference.parts) or any(
+                path.is_relative_to(p) for p in nested
             ):
                 continue
             directory = name in directory_names and not path.is_symlink()
@@ -283,6 +293,60 @@ def clean_workspace(control, root, nested, attachments):
                     raise
             else:
                 os.fsync(entry.fds[-1])
+
+
+def replacement_version(destination, path, raw, *, mirrored):
+    try:
+        with SafeFile(destination, path) as target:
+            if mirrored:
+                info = os.stat(target.parts[-1], dir_fd=target.fds[-1], follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    return None  # The mirror cleanup removes this type conflict.
+            return target.snapshot(max_bytes=replacement_limit(raw))[1]
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        # A symlink or file blocking a mirrored parent is also removed by cleanup.
+        if mirrored and error.errno in {errno.ENOTDIR, errno.ELOOP}:
+            return None
+        raise
+
+
+def prepare_attachments(manager, manifest, source, actual, locations, mirrors, completed):
+    # Stage all replacement bytes and expected versions before the first unlink.
+    staged = {}
+    remaining = manager.spec["max_backup_bytes"]
+    for name, root_str in actual.items():
+        if name in completed:
+            continue
+        root = Path(root_str)
+        destination = manager.store.root if name in mirrors else root
+        if name in mirrors and not is_owned_workspace(destination, root):
+            raise ValueError("Restore workspace mirror is not service-owned.")
+        nested = nested_roots(root, locations)
+        prefix = name + "/attachments/"
+        files = {}
+        for member, entry in manifest["files"].items():
+            if not member.startswith(prefix):
+                continue
+            reference = member[len(prefix):]
+            if reference == QUARANTINE or reference.startswith(QUARANTINE + "/"):
+                continue  # Never recreate quarantine from an older backup.
+            check()
+            raw = read(source, member, remaining)
+            if len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                raise ValueError("Backup member differs from its manifest.")
+            remaining -= len(raw)
+            path = root / reference
+            relative = str(path.relative_to(destination))
+            mirrored = (
+                name in mirrors and in_workspace_inventory(Path(reference).parts)
+                and not any(path.is_relative_to(n) for n in nested)
+            )
+            version = replacement_version(destination, relative, raw, mirrored=mirrored)
+            files[reference] = (relative, raw, version, entry["mode"])
+        staged[name] = (destination, nested, files)
+    return staged
 
 
 def capture(manager, manifest, stage, name, root, reference, total):
@@ -360,29 +424,17 @@ def restore(manager, row, manifest, source):
     with ExitStack() as resources:
         for root in sorted(map(Path, actual.values())):
             resources.enter_context(maintenance(root))
-        for name, root_str in actual.items():
-            root = Path(root_str)
-            if name in state["completed"]:
-                continue
+        staged = prepare_attachments(
+            manager, manifest, source, actual, locations, mirrors, state["completed"]
+        )
+        for name, (destination, nested, attachments) in staged.items():
+            root = Path(actual[name])
             check()
-            prefix = name + "/attachments/"
-            attachments = {
-                member[len(prefix):]: entry
-                for member, entry in manifest["files"].items() if member.startswith(prefix)
-            }
-            destination = root
             if name in mirrors:
-                destination = manager.store.root
-                if not is_owned_workspace(destination, root):
-                    raise ValueError("Restore workspace mirror is not service-owned.")
-                clean_workspace(destination, root, nested_roots(root, locations), attachments)
-            for reference, entry in attachments.items():
-                if reference == QUARANTINE or reference.startswith(QUARANTINE + "/"):
-                    continue  # Never recreate quarantine from an older backup.
-                write(
-                    destination, str((root / reference).relative_to(destination)),
-                    read(source, prefix + reference, manager.spec["max_backup_bytes"]), entry["mode"],
-                )
+                clean_workspace(destination, root, nested, attachments)
+            for path, raw, version, mode in attachments.values():
+                with SafeFile(destination, path, create_parents=True) as file:
+                    file.publish(raw, version, mode)
             if name not in databases:
                 state["completed"].append(name)
                 write(manager.store.root, journal, json.dumps(state).encode())
