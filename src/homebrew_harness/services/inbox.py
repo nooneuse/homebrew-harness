@@ -42,7 +42,7 @@ def _preview(*parts):
     return "\n".join(part for part in parts if isinstance(part, str) and part.strip())
 
 
-def _item(runtime, request, active_work, redact_text):
+def _item(runtime, request, run_work, redact_text):
     ref, kind = request["ref"], request["kind"]
     args = request.get("arguments") or {}
     title = TITLES.get(kind, kind.replace("_", " ").capitalize())
@@ -80,10 +80,10 @@ def _item(runtime, request, active_work, redact_text):
             work = ms.db.get("service_work", work_id) or {}
             subject = work.get("subject")
     else:
-        work_id = active_work["id"] if active_work else None
-        subject = active_work.get("subject") if active_work else None
-        if active_work and ref["target"]["id"] == active_work.get("run_id"):
-            child = runtime.child_for(active_work)
+        work_id = run_work["id"] if run_work else None
+        subject = run_work.get("subject") if run_work else None
+        if run_work:
+            child = runtime.child_for(run_work)
             raw = child.run_store.runtime.get("run_requests", ref["id"]) or {}
             created_at = raw.get("created_at")
         if request.get("tool"):
@@ -154,12 +154,9 @@ def build_inbox(runtime, *, work_id=None, include_expired=False, limit=50, redac
         raise ValueError("include_expired must be Boolean.")
     if work_id is not None:
         text(work_id, "work_id")
-    requests = runtime.requests(work_id)
+    requests, run_works = runtime.requests_with_work(work_id)
     items = {}
     now = time.time()
-    active_work = None
-    if any(r["ref"]["target"]["kind"] == "run" for r in requests):
-        active_work = runtime.store.work(work_id, runtime.id) if work_id else runtime.store.next_work(runtime.id)
 
     def add(request):
         state = request["state"]
@@ -169,13 +166,16 @@ def build_inbox(runtime, *, work_id=None, include_expired=False, limit=50, redac
             state = "expired"
         if state == "expired" and not include_expired:
             return
-        identity = request["ref"]["id"]
+        ref = request["ref"]
+        identity = ref["id"]
         if identity not in items:
-            item = _item(runtime, {**request, "state": state}, active_work, redact_text)
+            target = ref["target"]
+            run_work = run_works.get(target["id"]) if target["kind"] == "run" else None
+            item = _item(runtime, {**request, "state": state}, run_work, redact_text)
             if item:
                 items[identity] = item
 
-    # The legacy list includes the active Run but may only include the first
+    # The requests list includes active Runs but may only include the first
     # service page (or fall back to expired service requests). Fill from pages
     # up to the same bound regardless of the requested display limit.
     for request in requests:

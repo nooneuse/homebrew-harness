@@ -45,7 +45,9 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(model.requests, [])
 
     def test_park_waits_for_native_pause_and_resumes_same_run(self):
-        host, _ = self.host([reply("Done")])
+        # Park can interrupt an in-flight first response. The same Run may
+        # need another model call after resume, depending on when park wins.
+        host, _ = self.host([reply("Done"), reply("Done")])
         service = host.services.start(self.spec())
         self.addCleanup(lambda: (service.close(), service.wait_closed(8)))
         work = service.work.submit("Complete a bounded task")

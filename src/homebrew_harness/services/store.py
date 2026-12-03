@@ -367,6 +367,26 @@ class ServiceStore:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def active_works(self, service_id, *, connection=None):
+        with self.db.connection() if connection is None else nullcontext(connection) as conn:
+            return [json.loads(raw) for (raw,) in conn.execute(
+                "SELECT value FROM records WHERE section='service_work' AND owner=? "
+                "AND json_extract(value,'$.state')='in_progress' "
+                "ORDER BY json_extract(value,'$.priority') DESC, rowid",
+                ("service:" + service_id,),
+            )]
+
+    def ready_works(self, service_id):
+        with self.db.connection() as conn:
+            return [json.loads(raw) for (raw,) in conn.execute(
+                "SELECT value FROM records WHERE section='service_work' AND owner=? "
+                "AND json_extract(value,'$.state')='approved' "
+                "AND coalesce(json_extract(value,'$.pause_requested'),0)=0 "
+                "AND coalesce(json_extract(value,'$.cancel_requested'),0)=0 "
+                "ORDER BY json_extract(value,'$.priority') DESC, rowid",
+                ("service:" + service_id,),
+            )]
+
     def update_work(self, header, identity, *, clear_result=False, expected_revision=None, **changes):
         with self.db.write() as conn:
             self.guard(conn, header)

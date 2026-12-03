@@ -4,13 +4,16 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from examples.delivery_fixture import completion
 from homebrew_harness import ServiceSpec
+from homebrew_harness.contracts import SDKError
 from homebrew_harness.configuration import DEFAULT_SHUTDOWN_SECONDS
 from homebrew_harness.services.launcher import live
 from homebrew_harness.services.operations.retention import roots
@@ -44,6 +47,21 @@ def write(text, path="draft.txt"):
 ATTENTION = {"question": "Is the draft ready?", "reason": "Confirm", "impact": "Next step"}
 
 
+class Gate:
+    """Hold a background stage until the test has observed an overlap."""
+
+    def __init__(self, label, seconds):
+        self.label = label
+        self.seconds = seconds
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def hold(self):
+        self.entered.set()
+        if not self.release.wait(self.seconds):
+            raise AssertionError(f"Test did not release {self.label}")
+
+
 class WorkspaceTests(unittest.TestCase):
     setUp = runtime_fixture.ServiceRuntimeTests.setUp
     host = runtime_fixture.ServiceRuntimeTests.host
@@ -54,6 +72,238 @@ class WorkspaceTests(unittest.TestCase):
         service = host.services.start(self.spec(workspace_mode="isolated", **options))
         self.addCleanup(lambda: (service.close(), service.wait_closed(15)))
         return service
+
+    def pending_attention(self, work):
+        def waiting():
+            snapshot = work.snapshot()
+            if snapshot.state == "waiting" and not snapshot.execution_pending:
+                return next((r for r in work.requests() if r.kind == "attention" and r.state == "pending"), None)
+
+        return self.wait_for_work(work, waiting)
+
+    def wait_for_work(self, work, check=None):
+        try:
+            return eventually(check or (lambda: work.snapshot().state == "review"), 40)
+        except AssertionError:
+            self.fail(work.snapshot().data())
+
+    def launch_detached(self, host, *args, **kwargs):
+        # The detached launcher uses Python -I and ignores the test's PYTHONPATH.
+        source = Path(__file__).resolve().parents[2] / "src"
+        module = "homebrew_harness.services.launcher"
+        bootstrap = (
+            "import sys, runpy; "
+            f"sys.path.insert(0, {str(source)!r}); "
+            f"runpy.run_module({module!r}, run_name='__main__', alter_sys=True)"
+        )
+        popen = subprocess.Popen
+
+        def from_worktree(argv, *args, **kwargs):
+            if argv[1:5] == ["-I", "-B", "-m", module]:
+                argv = [*argv[:3], "-c", bootstrap, *argv[5:]]
+            return popen(argv, *args, **kwargs)
+
+        with patch("homebrew_harness.services.launcher.subprocess.Popen", side_effect=from_worktree):
+            service = host.services.start(*args, lifetime="detached", **kwargs)
+
+        def stop():
+            if live(self.control):
+                host.services.get(service.id, control=True).stop()
+                eventually(lambda: not live(self.control), 15)
+
+        self.addCleanup(stop)
+        return ready_service(service)
+
+    def assert_queued_after_tick(self, service, work):
+        # Give admission a complete turn while the test still holds every
+        # occupied slot; a snapshot immediately after submit would not suffice.
+        with service.runtime.lock:
+            service.runtime.tick()
+            queued = service.store.work(work.id)
+        self.assertEqual(queued["state"], "approved")
+        self.assertIsNone(queued["run_id"])
+
+    def test_waiting_shared_work_keeps_the_next_work_queued(self):
+        host, _ = self.host([
+            tool("request_attention", ATTENTION), reply("First completed"), reply("Second completed"),
+        ])
+        service = host.services.start(self.spec(run_defaults={"total_seconds": 150, "episode_model_calls": 5}))
+        self.addCleanup(lambda: (service.close(), service.wait_closed(15)))
+        first = service.work.submit("Ask before continuing in the shared workspace")
+        request = self.pending_attention(first)
+        eventually(lambda: first.snapshot().state == "waiting", 20)
+        second = service.work.submit("Run in the shared workspace after the first Work")
+        self.assert_queued_after_tick(service, second)
+        self.assertEqual([r.ref for r in service.requests()], [request.ref])
+
+        host.requests.answer(request.ref, text="Continue the first Work", decision_id="finish-first")
+        self.wait_for_work(first)
+        self.wait_for_work(second)
+        self.assertEqual(first.result().text, "First completed")
+        self.assertEqual(second.result().text, "Second completed")
+        for work in (first, second):
+            self.assertIsNone(service.store.work(work.id).get("run_workspace"))
+
+    def test_isolated_concurrency_cap_queues_the_third_work(self):
+        host, model = self.host([])
+        service = self.start(host, max_concurrent_works=2, run_defaults={
+            "total_seconds": 120, "request_seconds": 60,
+        })
+
+        def gated_reply(text):
+            gate = Gate(text, 60)
+            self.addCleanup(gate.release.set)
+
+            def respond(_request):
+                gate.hold()
+                return reply(text).model_dump(exclude_none=True)
+
+            model.responses.append(respond)
+            return gate
+
+        first_gate = gated_reply("First completed")
+        second_gate = gated_reply("Second completed")
+        model.responses.append(reply("Third completed").model_dump(exclude_none=True))
+        first = service.work.submit("Run the first Work")
+        self.assertTrue(first_gate.entered.wait(20), "first Work did not call the model")
+        second = service.work.submit("Run the second Work")
+        self.assertTrue(second_gate.entered.wait(20), "second Work did not overlap the first")
+        third = service.work.submit("Run the third Work once a slot opens")
+        self.assert_queued_after_tick(service, third)
+
+        first_gate.release.set()
+        eventually(lambda: first.snapshot().state == "review", 20)
+        eventually(lambda: third.snapshot().state == "review", 20)
+        self.assertEqual(third.result().text, "Third completed")
+        self.assertEqual(second.snapshot().state, "running")
+
+        second_gate.release.set()
+        eventually(lambda: second.snapshot().state == "review", 20)
+        self.assertEqual(second.result().text, "Second completed")
+
+    def test_failed_workspace_preparation_does_not_block_ready_work(self):
+        host, _ = self.host([reply("Healthy Work completed")])
+        service = self.start(host, run_defaults={"total_seconds": 120})
+
+        def fail_first(runtime, work):
+            if work["prompt"] == "Unavailable workspace":
+                raise ValueError("Test checkout is unavailable.")
+            return prepare_work_workspace(runtime, work)
+
+        with patch("homebrew_harness.services.runtime.prepare_work_workspace", side_effect=fail_first):
+            with service.runtime.lock:
+                first = service.work.submit("Unavailable workspace", priority=100)
+                second = service.work.submit("Healthy workspace")
+            self.wait_for_work(second)
+            self.assertEqual(second.result().text, "Healthy Work completed")
+            self.assertEqual(first.snapshot().state, "approved")
+            failure = service.store.work(first.id)["error_info"]
+            self.assertEqual(failure["type"], "ValueError")
+            self.assertEqual(failure["details"]["phase"], "work_tick")
+            first.cancel()
+
+    def test_two_native_questions_keep_their_work_owners_live_and_offline(self):
+        questions = ["Which value belongs to the first Work?", "Which value belongs to the second Work?"]
+        host, _ = self.host([
+            *(tool("request_attention", {**ATTENTION, "question": question}) for question in questions),
+            reply("Second answered"), reply("First answered"),
+        ])
+        service = self.launch_detached(host, self.spec(
+            workspace_mode="isolated", max_concurrent_works=2, run_defaults={
+                "episode_model_calls": 6, "total_seconds": 180,
+                "request_seconds": 20, "heartbeat_timeout": 30,
+            },
+        ))
+        first = service.work.submit("Ask about the first Work")
+        first_request = self.pending_attention(first)
+        second = service.work.submit("Ask about the second Work")
+        second_request = self.pending_attention(second)
+        pairs = [(first, first_request), (second, second_request)]
+        refs = {first_request.ref, second_request.ref}
+        self.assertNotEqual(first_request.ref.id, second_request.ref.id)
+        self.assertNotEqual(first_request.ref.target.id, second_request.ref.target.id)
+        self.assertCountEqual([r.ref for r in host.requests.list(target=service.ref)], refs)
+
+        listing = service.inbox()
+        items = {item["ref"]["id"]: item for item in listing["items"]}
+        self.assertEqual(set(items), {ref.id for ref in refs})
+        self.assertEqual(listing["counts"]["questions"], 2)
+        for (work, request), question in zip(pairs, questions):
+            with self.subTest(work=work.id):
+                item = items[request.ref.id]
+                self.assertEqual(request.ref.target.owner_id, service.id)
+                self.assertEqual(item["ref"]["target"]["id"], request.ref.target.id)
+                self.assertEqual(item["group_key"], "work:" + work.id)
+                self.assertEqual(item["preview"], question)
+                self.assertIsNotNone(item["created_at"])
+                self.assertEqual([i["ref"]["id"] for i in service.inbox(work.id)["items"]], [request.ref.id])
+
+        # An abrupt stop leaves the exact requests pending on disk. A graceful
+        # pause changes their input epoch and can invalidate those requests.
+        os.kill(service.store.get(service.id)["pid"], signal.SIGKILL)
+        eventually(lambda: not live(self.control), 15)
+        self.assertCountEqual([r.ref for r in service.requests()], refs)
+        for work, request in pairs:
+            self.assertEqual([r.ref for r in service.requests(work.id)], [request.ref])
+
+        resumed = self.launch_detached(host, identity=service.id)
+        first, second = resumed.work.get(first.id), resumed.work.get(second.id)
+        # The later Work must be reachable before the head of the queue settles.
+        host.requests.answer(second_request.ref, text="Use the second value", decision_id="answer-second")
+        self.wait_for_work(second)
+        self.assertEqual(second.result().text, "Second answered")
+        self.assertEqual([r.ref for r in resumed.requests()], [first_request.ref])
+        host.requests.answer(first_request.ref, text="Use the first value", decision_id="answer-first")
+        self.wait_for_work(first)
+        self.assertEqual(first.result().text, "First answered")
+        self.assertEqual(resumed.requests(), ())
+
+    def test_quiesce_and_resume_park_both_isolated_runs(self):
+        host, _ = self.host([
+            write("first draft"), tool("request_attention", ATTENTION),
+            write("second draft"), tool("request_attention", ATTENTION),
+            reply("First resumed"), reply("Second resumed"),
+        ])
+        service = self.start(host, max_concurrent_works=2, run_defaults={
+            "episode_model_calls": 5, "total_seconds": 120,
+        })
+        first = service.work.submit("Write the first draft, then ask")
+        first_request = self.pending_attention(first)
+        second = service.work.submit("Write the second draft, then ask")
+        second_request = self.pending_attention(second)
+        drafts = [(first, first_request, "first draft"), (second, second_request, "second draft")]
+        locations = {work.id: location(service, work) for work, _, _ in drafts}
+
+        with service.runtime.lock:
+            # Simulate an interruption after native acceptance but before the
+            # second Work's launch receipt was linked in the service store.
+            service.store.update_work(service.runtime.header, second.id, run_id=None, run_locations={})
+            park = service.quiesce()
+        parked_operation = self.wait_operation(service, park)
+        self.assertTrue(parked_operation["result"]["parked"])
+        self.assertEqual(parked_operation["result"]["native_runs"], 2)
+        self.assertEqual(service.health()["operations_phase"], "parked")
+        for work, request, text in drafts:
+            with self.subTest(parked=work.id):
+                parked = work.snapshot()
+                self.assertEqual(parked.state, "paused")
+                self.assertFalse(parked.execution_pending)
+                self.assertTrue(parked.details["native_execution"]["cleanup"]["complete"])
+                self.assertEqual(parked.details["run_id"], request.ref.target.id)
+                self.assertEqual((locations[work.id] / "draft.txt").read_text(), text)
+
+        self.wait_operation(service, service.resume_operations())
+        self.assertEqual(service.health()["operations_phase"], "active")
+        for work, request, text in drafts:
+            with self.subTest(resumed=work.id):
+                self.wait_for_work(work)
+                self.assertEqual(work.snapshot().details["run_id"], request.ref.target.id)
+                self.assertEqual(location(service, work), locations[work.id])
+                self.assertEqual((locations[work.id] / "draft.txt").read_text(), text)
+        self.assertFalse((self.workspace / "draft.txt").exists())
+        service.close()
+        self.assertTrue(service.wait_closed(15), service.snapshot().data())
+        self.assertTrue(service.snapshot().cleanup["resources_closed"])
 
     def test_spec_defaults_preserve_saved_shape_and_fingerprint(self):
         legacy = {
@@ -148,44 +398,16 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_restart_uses_existing_workspace_and_native_run(self):
         host, _ = self.host([write("retained"), tool("request_attention", ATTENTION), reply("Done")])
-        # The detached launcher uses Python -I, so the parent test's PYTHONPATH
-        # is ignored. Load this worktree (not the venv's installed checkout).
-        source = Path(__file__).resolve().parents[2] / "src"
-        module = "homebrew_harness.services.launcher"
-        bootstrap = (
-            "import sys, runpy; "
-            f"sys.path.insert(0, {str(source)!r}); "
-            f"runpy.run_module({module!r}, run_name='__main__', alter_sys=True)"
-        )
-        popen = subprocess.Popen
-
-        def from_worktree(argv, *args, **kwargs):
-            if argv[1:5] == ["-I", "-B", "-m", module]:
-                argv = [*argv[:3], "-c", bootstrap, *argv[5:]]
-            return popen(argv, *args, **kwargs)
-
-        def launch(*args, **kwargs):
-            with patch("homebrew_harness.services.launcher.subprocess.Popen", side_effect=from_worktree):
-                return host.services.start(*args, lifetime="detached", **kwargs)
-
-        service = launch(self.spec(workspace_mode="isolated", run_defaults={
+        service = self.launch_detached(host, self.spec(workspace_mode="isolated", run_defaults={
             "episode_model_calls": 5, "total_seconds": 120,
             "request_seconds": 20, "heartbeat_timeout": 30,
         }))
-
-        def stop():
-            if live(self.control):
-                host.services.get(service.id, control=True).stop()
-                eventually(lambda: not live(self.control), 15)
-
-        self.addCleanup(stop)
-        ready_service(service)
         work = service.work.submit("Edit draft.txt, then ask")
-        request = eventually(lambda: next(iter(service.requests()), None), 25)
+        request = self.pending_attention(work)
         bound = service.store.work(work.id)
         os.kill(service.store.get(service.id)["pid"], signal.SIGKILL)
         eventually(lambda: not live(self.control), 10)
-        resumed = ready_service(launch(identity=service.id))
+        resumed = self.launch_detached(host, identity=service.id)
         again = resumed.work.get(work.id)
         recovered = eventually(lambda: next(iter(resumed.requests()), None), 20)
         self.assertEqual(recovered.ref.id, request.ref.id)
@@ -252,6 +474,177 @@ class IsolatedDeliveryTests(unittest.TestCase):
     start = delivery_fixture.FlowTests.start
     pending_target = delivery_fixture.FlowTests.pending_target
     wait_operation = operations_fixture.OperationTests.wait_operation
+
+    def test_parallel_isolated_work_publishes_separate_candidates_and_prs(self):
+        handler = self.peer.server.RequestHandlerClass
+        emit = handler.emit
+        first_response = Gate("first Work's final model response", 120)
+        second_response = Gate("second Work's final model response", 120)
+
+        def hold_after_write(peer, payload, *args, **kwargs):
+            choices = payload.get("choices", []) if isinstance(payload, dict) else []
+            if choices and choices[0]["message"].get("content") == "Scoped implementation complete.":
+                gate = second_response if first_response.entered.is_set() else first_response
+                gate.hold()
+            return emit(peer, payload, *args, **kwargs)
+
+        def published(work):
+            identity = service.store.work(work.id).get("changeset_id")
+            if identity:
+                row = service.delivery(identity)
+                if row["state"] in {"failed", "quality_failed", "superseded"}:
+                    raise AssertionError(row)
+                if row.get("change_request"):
+                    return row
+            return None
+
+        with patch.object(handler, "emit", hold_after_write):
+            # Reuse the common Git/quality configuration without changing the shared fixture.
+            start = self.host.services.start
+            with patch.object(self.host.services, "start", side_effect=lambda spec: start(
+                replace(spec, max_concurrent_works=2),
+            )):
+                service = self.start(
+                    workspace_mode="isolated", merge={"mode": "manual", "poll_seconds": 0.1},
+                    gate_seconds=120, run_defaults={"total_seconds": 240, "request_seconds": 150},
+                )
+            try:
+                first = service.work.submit("Fix the value in the first isolated Work")
+                self.assertTrue(first_response.entered.wait(35), "first Work did not write")
+                self.peer.coding_value = "2\n"
+                second = service.work.submit("Fix the value in the second isolated Work")
+                self.assertTrue(second_response.entered.wait(35), "second Work did not overlap the first")
+                first_root, second_root = location(service, first), location(service, second)
+                for work, root in ((first, first_root), (second, second_root)):
+                    self.assertEqual(root, self.control / ".harness/workspaces" / work.id / "rev_0/workspace")
+                    self.assertEqual(work.snapshot().state, "running")
+                self.assertEqual((first_root / "src/value.txt").read_text(), "1\n")
+                self.assertEqual((second_root / "src/value.txt").read_text(), "2\n")
+                self.assertEqual((self.workspace / "src/value.txt").read_text(), "0\n")
+                self.assertEqual(self.peer.pulls, [])
+                active = eventually(lambda: service.health()["active_works"] if
+                                    len(service.health()["active_works"]) == 2 else None, 10)
+                self.assertEqual(service.snapshot().details["active_works"], active)
+                self.assertCountEqual(active, [
+                    {"work_id": work.id, "run_id": work.snapshot().details["run_id"], "state": "in_progress"}
+                    for work in (first, second)
+                ])
+
+                first_response.release.set()
+                first_pr = eventually(lambda: published(first), 75)
+                self.assertEqual(second.snapshot().state, "running")
+                self.assertIsNone(service.store.work(second.id).get("changeset_id"))
+                self.assertEqual(len(self.peer.pulls), 1)
+
+                second_response.release.set()
+                second_pr = eventually(lambda: published(second), 90)
+            finally:
+                first_response.release.set()
+                second_response.release.set()
+
+        self.assertNotEqual(first_pr["id"], second_pr["id"])
+        self.assertNotEqual(first_pr["branch"], second_pr["branch"])
+        self.assertNotEqual(first_pr["candidate"]["commit"], second_pr["candidate"]["commit"])
+        self.assertEqual(len(self.peer.pulls), 2)
+        pulls = {pull["number"]: pull for pull in self.peer.pulls}
+        repo = "--git-dir=" + str(self.remote)
+        for work, row, text in ((first, first_pr, "1\n"), (second, second_pr, "2\n")):
+            self.assertEqual(row["work_id"], work.id)
+            branch = pulls[row["change_request"]["number"]]["head"]["ref"]
+            self.assertEqual(branch, row["branch"].removeprefix("refs/heads/"))
+            self.assertEqual(self.run_git(repo, "rev-parse", branch).decode().strip(), row["candidate"]["commit"])
+            self.assertEqual(self.run_git(repo, "show", branch + ":src/value.txt"), text.encode())
+            self.assertEqual((location(service, work) / "src/value.txt").read_text(), text)
+        self.assertEqual(self.run_git(repo, "show", "main:src/value.txt"), b"0\n")
+        self.assertEqual((self.workspace / "src/value.txt").read_text(), "0\n")
+
+    def test_waiting_work_yields_slot_and_inbox_keeps_delivery_decision_separate(self):
+        handler = self.peer.server.RequestHandlerClass
+        emit = handler.emit
+        asked = False
+
+        def ask_after_first_write(peer, payload, *args, **kwargs):
+            nonlocal asked
+            choices = payload.get("choices", []) if isinstance(payload, dict) else []
+            if choices and choices[0]["message"].get("content") == "Scoped implementation complete." and not asked:
+                asked = True
+                payload = completion(tool="request_attention", arguments={**ATTENTION, "question": "Which variant?"})
+                payload["choices"][0]["message"]["tool_calls"][0]["id"] = "variant"
+            return emit(peer, payload, *args, **kwargs)
+
+        with patch.object(handler, "emit", ask_after_first_write):
+            service = self.start(workspace_mode="isolated", auto_actions=[], run_defaults={
+                "total_seconds": 180, "tools": ["read_file", "write_file", "request_attention"],
+            })
+            first = service.work.submit("Ask about the first patch")
+            eventually(lambda: first.snapshot().state == "waiting", 30)
+            first_root = location(service, first)
+            first_run = first.snapshot().details["run_id"]
+            self.peer.coding_value = "2\n"
+            second = service.work.submit("Finish the second patch")
+            eventually(lambda: second.snapshot().state == "review", 30)
+            self.assertEqual(second.snapshot().details["native_execution"]["state"], "completed")
+            self.assertNotEqual(location(service, second), first_root)
+            eventually(lambda: any(r.kind == "delivery_authority" for r in second.requests()), 60)
+            self.assertEqual(first.snapshot().state, "waiting")
+
+            listing = service.inbox()
+            question = next(item for item in listing["items"] if item["kind"] == "attention")
+            delivery = next(item for item in listing["items"] if item["kind"] == "delivery_authority")
+            self.assertEqual(question["preview"], "Which variant?")
+            self.assertEqual(question["group_key"], "work:" + first.id)
+            self.assertEqual(delivery["group_key"], "work:" + second.id)
+            result = service.decide_inbox(
+                [{"token": str(question["index"]), "decision": "answer", "text": "Keep the first variant"}],
+                snapshot=listing["digest"], request_id="answer-variant",
+            )
+            self.assertEqual(result["results"][question["ref"]["id"]]["state"], "confirmed")
+            eventually(lambda: first.snapshot().state == "review", 30)
+            self.assertEqual(first.snapshot().details["run_id"], first_run)
+            self.assertEqual(location(service, first), first_root)
+            self.assertEqual((first_root / "src/value.txt").read_text(), "1\n")
+            self.assertEqual((self.workspace / "src/value.txt").read_text(), "0\n")
+
+    def test_delivery_settings_check_a_running_non_primary_work(self):
+        handler = self.peer.server.RequestHandlerClass
+        emit = handler.emit
+        first_asked = threading.Event()
+        second_response = Gate("second Work's active model request", 90)
+
+        def hold_second_response(peer, payload, *args, **kwargs):
+            choices = payload.get("choices", []) if isinstance(payload, dict) else []
+            if choices and choices[0]["message"].get("content") == "Scoped implementation complete.":
+                if first_asked.is_set():
+                    # The client closes this request when the Run is paused.
+                    second_response.hold()
+                    return
+                first_asked.set()
+                payload = completion(tool="request_attention", arguments=ATTENTION)
+                payload["choices"][0]["message"]["tool_calls"][0]["id"] = "pause-guard"
+            return emit(peer, payload, *args, **kwargs)
+
+        with patch.object(handler, "emit", hold_second_response):
+            service = self.start(workspace_mode="isolated", run_defaults={
+                "total_seconds": 150, "request_seconds": 100,
+                "tools": ["read_file", "write_file", "request_attention"],
+            })
+            try:
+                first = service.work.submit("Pause the first Work")
+                eventually(lambda: first.snapshot().state == "waiting", 30)
+                first.pause()
+                eventually(lambda: first.snapshot().state == "paused" and not first.snapshot().execution_pending, 30)
+                second = service.work.submit("Hold a running second Work")
+                self.assertTrue(second_response.entered.wait(30))
+                with service.runtime.lock:
+                    self.assertEqual(service.snapshot().details["active_work"], first.id)
+                    self.assertEqual(second.snapshot().state, "running")
+                    service.pause("all")
+                    with self.assertRaisesRegex((ValueError, SDKError), "Pause all Service activity"):
+                        service.configure_base_updates("periodic")
+                eventually(lambda: second.snapshot().state == "paused" and not second.snapshot().execution_pending, 30)
+                self.assertEqual(service.configure_base_updates("periodic")["base_update"], "periodic")
+            finally:
+                second_response.release.set()
 
     def test_audit_and_delivery_do_not_use_isolated_draft_as_primary(self):
         primary = self.workspace / "src/value.txt"

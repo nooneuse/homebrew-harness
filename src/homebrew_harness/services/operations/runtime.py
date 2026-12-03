@@ -273,18 +273,7 @@ class Operations:
         if self.runtime.maintenance:
             self.runtime.maintenance.close()
         with self.runtime.lock:
-            work = self.store.next_work(self.runtime.id)
-            if work and work.get("run_id"):
-                handle = self.runtime._handle(work)
-                native = self.runtime.child_for(work).run_store.get(handle.id)
-                if native["status"] not in {"completed", "failed", "cancelled"}:
-                    if not work["pause_requested"]:
-                        self.store.update_work(
-                            self.runtime.header, work["id"], service_paused=True
-                        )
-                    handle.pause()
-                    if not handle.owned:
-                        handle.supervise()
+            self.runtime._pause_active_runs()
             handles = [
                 h
                 for child in self.runtime.children.values()
@@ -296,7 +285,7 @@ class Operations:
             while not handle.wait_closed(0.05):
                 check(cancel_events=(self.stop,))
         with self.runtime.lock:
-            self.runtime.tick()
+            self.runtime._settle_drained_runs()
         if (
             self.runtime.maintenance
             and self.runtime.maintenance.delivery
