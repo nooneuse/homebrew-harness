@@ -66,7 +66,8 @@ def matches(path, patterns):
 
 
 def snapshot(
-    root, patterns=("**/*",), *, max_files=5000, max_bytes=32_000_000, max_paths=100000
+    root, patterns=("**/*",), *, max_files=5000, max_bytes=32_000_000, max_paths=100000,
+    skip_symlinks=False,
 ):
     root = canonical_root(root)
     records, total, paths_seen = {}, 0, 0
@@ -88,6 +89,8 @@ def snapshot(
             if name in _EXCLUDED or sensitive_path((*relative.parts, name)):
                 continue
             if path.is_symlink():
+                if skip_symlinks:
+                    continue
                 raise TestRunnerError(
                     "Watched source directories must not be symlinks."
                 )
@@ -107,6 +110,8 @@ def snapshot(
                 or sensitive_path(Path(path).parts)
                 or not matches(path, patterns)
             ):
+                continue
+            if skip_symlinks and (parent / name).is_symlink():
                 continue
             with SafeFile(root, path) as target, target.open_read() as stream:
                 info = os.fstat(stream.fileno())

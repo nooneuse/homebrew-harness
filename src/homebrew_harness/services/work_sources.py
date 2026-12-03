@@ -35,17 +35,18 @@ class WorkSources:
             )
             target_base = candidate.get("target_base")
         target_base = target_base or (work.get("baseline") or {}).get("head")
-        rows.append(
-            {
-                "target_base": target_base,
-                "source_ref": "draft:" + work["id"],
-                "role": "current_draft",
-                "workspace": str(root),
-                "commit": self.git.head(root),
-                "mutable": True,
-                "snapshot_limits": limits,
-            }
-        )
+        if str(root) not in work.get("retired_workspaces", ()):
+            rows.append(
+                {
+                    "target_base": target_base,
+                    "source_ref": "draft:" + work["id"],
+                    "role": "current_draft",
+                    "workspace": str(root),
+                    "commit": self.git.head(root),
+                    "mutable": True,
+                    "snapshot_limits": limits,
+                }
+            )
         with self.store.db.connection() as conn:
             candidates = conn.execute(
                 "SELECT value FROM records WHERE section='service_changesets' AND owner=? "

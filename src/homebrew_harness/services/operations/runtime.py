@@ -5,7 +5,9 @@ from homebrew_harness.runtime.errors import failure_fields
 import json
 import threading
 import time
+from pathlib import Path
 
+from homebrew_harness.services.work_workspaces import workspace_in_use
 from homebrew_harness.execution.execution_control import control_scope, check, acquired
 from homebrew_harness.execution.model_gateway import Deadline
 from homebrew_harness.services.protocol import fingerprint, request_key
@@ -145,13 +147,10 @@ class Operations:
         }
 
     def claim(self):
-        active = self.store.next_work(self.runtime.id)
         with self.store.db.write() as conn:
             meta = self.store.guard(conn, self.runtime.header)
-            busy = bool(
-                active
-                and active["state"] == "in_progress"
-                and meta.get("operations_phase", "active") == "active"
+            busy = meta.get("operations_phase", "active") == "active" and workspace_in_use(
+                self.runtime, Path(self.runtime.spec.workspace), connection=conn
             )
             raw = conn.execute(
                 "SELECT value FROM records WHERE section='service_operations' AND owner=? "
@@ -273,19 +272,10 @@ class Operations:
     def park(self):
         if self.runtime.maintenance:
             self.runtime.maintenance.close()
-        with self.runtime.lock:
-            work = self.store.next_work(self.runtime.id)
-            if work and work.get("run_id"):
-                handle = self.runtime._handle(work)
-                native = self.runtime.child_for(work).run_store.get(handle.id)
-                if native["status"] not in {"completed", "failed", "cancelled"}:
-                    if not work["pause_requested"]:
-                        self.store.update_work(
-                            self.runtime.header, work["id"], service_paused=True
-                        )
-                    handle.pause()
-                    if not handle.owned:
-                        handle.supervise()
+        # Quiesce closed admission before this worker ran. Let any checkout
+        # already in progress leave its preparation path before parking.
+        with acquired(self.runtime.tick_lock, cancel_events=(self.stop,)), self.runtime.lock:
+            self.runtime._pause_active_runs()
             handles = [
                 h
                 for child in self.runtime.children.values()
@@ -297,7 +287,7 @@ class Operations:
             while not handle.wait_closed(0.05):
                 check(cancel_events=(self.stop,))
         with self.runtime.lock:
-            self.runtime.tick()
+            self.runtime._settle_drained_runs()
         if (
             self.runtime.maintenance
             and self.runtime.maintenance.delivery

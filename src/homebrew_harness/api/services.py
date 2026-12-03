@@ -54,6 +54,7 @@ class ServiceHandle(ServiceControls, Handle):
                 "generation": meta["generation"],
                 "active_work": meta.get("active_work"),
                 "active_run": meta.get("active_run"),
+                "active_works": meta.get("active_works", []),
                 "launch": meta.get("launch"),
                 "scope": meta["scope"],
                 "heartbeat_at": meta["heartbeat_at"],
@@ -86,33 +87,60 @@ class ServiceHandle(ServiceControls, Handle):
         if method == "snapshot":
             return self.snapshot().data()
         if method in {"work_get", "requests"}:
-            from .core import Harness
+            from pathlib import Path
+
             from homebrew_harness.services.runtime import saved_config
+            from homebrew_harness.services.work_workspaces import is_owned_workspace
+            from .core import Harness
 
             meta = self.store.get(self.id)
-            work = (
-                self.store.work(payload["id"], self.id)
-                if method == "work_get"
-                else self.store.work(payload["work_id"], self.id)
-                if payload and payload.get("work_id")
-                else self.store.next_work(self.id)
-            )
-            if work is None:
-                return []
-            if not work["run_id"]:
-                return work if method == "work_get" else []
-            with Harness(
-                workdir=meta["spec"]["workspace"], config=saved_config(meta["config"])
-            ) as observer:
-                if method == "requests":
-                    return [
-                        r.data()
-                        for r in observer.requests.list(
-                            target=ExecutionRef("run", work["run_id"])
+            workspace = Path(meta["spec"]["workspace"])
+
+            def run_workspace(work):
+                selected = Path(work.get("run_workspace") or workspace)
+                if selected != workspace and not is_owned_workspace(self.store.root, selected):
+                    raise ValueError("Run workspace is outside its owner or is missing.")
+                return selected
+
+            if method == "requests":
+                work_id = (payload or {}).get("work_id")
+                if work_id is not None:
+                    works = [self.store.work(work_id, self.id)]
+                elif meta["spec"].get("workspace_mode") == "isolated":
+                    works = self.store.active_works(self.id)
+                else:
+                    work = self.store.next_work(self.id)
+                    works = [work] if work else []
+                works = [
+                    work
+                    for work in works
+                    if work.get("run_id")
+                    and work.get("run_workspace") not in work.get("retired_workspaces", ())
+                ]
+                if not works:
+                    return []
+                config = saved_config(meta["config"])
+                requests = []
+                for work in works:
+                    with Harness(workdir=run_workspace(work), config=config) as observer:
+                        requests.extend(
+                            r.data()
+                            for r in observer.requests.list(
+                                target=ExecutionRef("run", work["run_id"])
+                            )
                         )
-                    ]
+                return requests
+            work = self.store.work(payload["id"], self.id)
+            if not work["run_id"]:
+                return work
+            summary = self.store.summary(work)
+            if work.get("run_workspace") in work.get("retired_workspaces", ()):
+                return summary
+            with Harness(
+                workdir=run_workspace(work), config=saved_config(meta["config"])
+            ) as observer:
                 return {
-                    **self.store.summary(work),
+                    **summary,
                     "execution": observer.runs.get(work["run_id"]).snapshot().data(),
                 }
         raise SDKError(

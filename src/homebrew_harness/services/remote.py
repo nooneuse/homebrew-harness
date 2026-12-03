@@ -64,8 +64,7 @@ class RemoteService(ServiceControls, Handle):
                 "live_owner": value.get("live_owner", True),
             },
             details={
-                key: value.get(key)
-                for key in (
+                **{key: value.get(key) for key in (
                     "profile",
                     "maintenance",
                     "runtime_failures",
@@ -76,7 +75,8 @@ class RemoteService(ServiceControls, Handle):
                     "heartbeat_at",
                     "work_counts",
                     "launch",
-                )
+                )},
+                "active_works": value.get("active_works", []),
             },
         )
 

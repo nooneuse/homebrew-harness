@@ -3,6 +3,7 @@
 from homebrew_harness.runtime.limits import expired, minimum, remaining
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -13,7 +14,9 @@ from homebrew_harness.execution.model_gateway import Deadline
 from homebrew_harness.execution.test_runner import load_test_runner
 from homebrew_harness.services.protocol import request_key, fingerprint
 from homebrew_harness.services.maintenance_spec import within
+from homebrew_harness.services.work_workspaces import REPAIR_ROOT, workspace_in_use
 from homebrew_harness.security.data_boundary import redact
+from homebrew_harness.security.safe_files import SafeFile
 from .spec import read_values
 from .git import GitBackend, StaleDelivery
 from .store import DeliveryStore
@@ -176,6 +179,7 @@ class Delivery:
         return self.runtime.store.update_work(
             self.runtime.header,
             work["id"],
+            expected_revision=work["revision"],
             baseline={"files": files, "head": head},
         )
 
@@ -416,17 +420,17 @@ class Delivery:
             if not work.get("baseline"):
                 raise ValueError("Work has no frozen input baseline.")
             with self.runtime.lock:
-                active = self.runtime.store.next_work(self.ms.id)
-                if active and active["state"] == "in_progress":
+                workspace = Path(work.get("run_workspace") or self.runtime.spec.workspace)
+                if workspace_in_use(self.runtime, workspace):
                     return
-                self.preparing = True
+                workspace = self.runtime.child_for(work).workdir
                 row = self.store.update(
                     "changesets",
                     row["id"],
                     state="preparing",
                     attempts=row["attempts"] + 1,
                 )
-                workspace = self.runtime.child_for(work).workdir
+                self.preparing = True
             try:
                 previous = (
                     self.store.get("changesets", row["previous"])["candidate"]
@@ -968,14 +972,14 @@ class Delivery:
             "draft:" + work["id"],
             "ci-draft-" + row["id"] + "-" + str(count),
         )
-        directory = (
-            self.runtime.store.root
-            / ".harness/delivery/repairs"
-            / row["id"]
-            / str(count)
-            / __import__("uuid").uuid4().hex
+        control = self.runtime.store.root
+        relative = (
+            REPAIR_ROOT / row["id"] / str(count) / __import__("uuid").uuid4().hex
         )
-        directory.mkdir(parents=True, exist_ok=True)
+        with SafeFile(control, str(relative), create_parents=True) as entry:
+            os.mkdir(entry.parts[-1], 0o700, dir_fd=entry.fds[-1])
+            os.fsync(entry.fds[-1])
+        directory = control / relative
         import shutil
 
         workspace = directory / "workspace"
@@ -1089,6 +1093,10 @@ class Delivery:
             current.update(
                 state="approved",
                 run_workspace=str(workspace),
+                isolated_workspace=bool(
+                    current.get("isolated_workspace")
+                    or self.runtime.spec.workspace_mode == "isolated"
+                ),
                 run_history=[*current.get("run_history", []), current["run_id"]],
                 run_id=None,
                 run_spec=spec.data(),
@@ -1123,17 +1131,14 @@ class Delivery:
 
     def sync_pending(self):
         import hashlib
-        from homebrew_harness.security.safe_files import SafeFile
         from homebrew_harness.execution.execution_leases import (
             file_update_batch,
             file_update_lease,
         )
         from homebrew_harness.services.maintenance_spec import within
 
+        root = Path(self.runtime.spec.workspace)
         with self.runtime.lock:
-            active = self.runtime.store.next_work(self.ms.id)
-            if active and active["state"] == "in_progress":
-                return False
             with self.ms.db.connection() as conn:
                 pending = [
                     json.loads(r[0])
@@ -1142,11 +1147,24 @@ class Delivery:
                         ("service:" + self.ms.id,),
                     )
                 ]
+            isolated = self.runtime.spec.workspace_mode == "isolated"
+            stale = {work["id"] for work in pending if isolated or work.get("isolated_workspace")}
+            if stale:
+                with self.ms.db.write() as conn:
+                    self.runtime.store.guard(conn, self.runtime.header)
+                    for identity in stale:
+                        work = self.ms.db._get(conn, "service_work", identity)
+                        if (work.get("workspace_sync") or {}).get("state") in {"pending", "conflict"}:
+                            work.pop("workspace_sync")
+                            work["revision"] += 1
+                            self.ms.db._put(conn, "service_work", identity, work)
+                pending = [work for work in pending if work["id"] not in stale]
             if not pending:
                 return True
+            if workspace_in_use(self.runtime, root):
+                return False
             self.preparing = True
         try:
-            root = Path(self.runtime.spec.workspace)
             for work in pending:
                 row = self.store.get(
                     "changesets", work["workspace_sync"]["changeset_id"]

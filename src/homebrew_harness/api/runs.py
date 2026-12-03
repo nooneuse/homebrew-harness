@@ -349,7 +349,7 @@ class Runs:
         self.core, self.owned, self.lock = core, {}, threading.RLock()
 
     @host_operation
-    def start(self, spec, *, lifetime="attached", request_id=None, _coding_resources=None):
+    def start(self, spec, *, lifetime="attached", request_id=None, _coding_resources=None, _accept_guard=None):
         self.core.check_open()
         self.core.config.require_reconstructable()
         if not isinstance(spec, RunSpec):
@@ -389,6 +389,8 @@ class Runs:
                 value["coding_resources"] = _coding_resources
             if spec.mcp:
                 value["expected_mcp"] = bindings["mcp"]
+            if _accept_guard is not None:
+                _accept_guard()
             db._put(
                 conn,
                 "api_submissions",
