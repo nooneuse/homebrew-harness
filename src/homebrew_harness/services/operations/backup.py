@@ -1,18 +1,26 @@
 """Quiescent service backup sets and guarded restoration of their original roots."""
 
+import errno
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import stat
 from contextlib import ExitStack
 from pathlib import Path
 
 from homebrew_harness.execution.execution_control import check
+from homebrew_harness.execution.source_snapshot import _EXCLUDED
+from homebrew_harness.security.data_boundary import sensitive_path
+from homebrew_harness.security.file_visibility import host_managed_parts, reserved_alias
 from homebrew_harness.security.safe_files import SafeFile, canonical_root
+from homebrew_harness.services.work_workspaces import is_owned_workspace
 from homebrew_harness.storage.durable_runtime import DurableStore
 from homebrew_harness.storage.storage_admin import maintenance
 from .retention import roots, business_fingerprint, refresh
+
+QUARANTINE = ".harness/service_operations/quarantine"
 
 
 def location(manager, identity):
@@ -34,9 +42,14 @@ def read(root, path, limit):
     return raw
 
 
+def replacement_limit(raw):
+    # SafeFile.publish rechecks the target with its default 64 MiB limit.
+    return min(max(len(raw), 4_000_000), 64 * 1024 * 1024)
+
+
 def write(root, path, raw, mode=0o600):
     with SafeFile(root, path, create_parents=True) as file:
-        file.publish(raw, file.snapshot(max_bytes=max(len(raw), 4_000_000))[1], mode)
+        file.publish(raw, file.snapshot(max_bytes=replacement_limit(raw))[1], mode)
 
 
 def verify(manager, path):
@@ -63,8 +76,18 @@ def verify(manager, path):
             or hashlib.sha256(raw).hexdigest() != entry["sha256"]
         ):
             raise ValueError("Backup member differs from its manifest.")
+    mirrors = manifest.get("workspace_mirrors", [])
+    if not isinstance(mirrors, list) or any(
+        not isinstance(name, str)
+        or not re.fullmatch(r"(?:isolated|repair)_[0-9a-f]{16}", name)
+        or name not in manifest["roots"]
+        for name in mirrors
+    ):
+        raise ValueError("Backup has invalid workspace mirrors.")
     for name in manifest["roots"]:
         if name + "/database.sqlite3" not in manifest["files"]:
+            if name in mirrors:
+                continue  # This owned workspace had not started a Run yet.
             raise ValueError("Backup lacks a root database.")
         connection = sqlite3.connect(
             (root / name / "database.sqlite3").as_uri() + "?mode=ro", uri=True
@@ -125,33 +148,44 @@ def _create(manager, row):
         "files": {},
     }
     total = 0
-    bound_roots = roots(manager)
+    locations = roots(manager)
+    mirrors = {
+        name for name, root in locations.items()
+        if name not in {"control", "workspace"} and is_owned_workspace(manager.store.root, root)
+    }
+    if mirrors:
+        manifest["workspace_mirrors"] = sorted(mirrors)
+    bound_roots = {
+        name: root for name, root in locations.items()
+        if name in mirrors or DurableStore(root).backend().exists()
+    }
     for name, root in bound_roots.items():
         check()
-        db = DurableStore(root).backend()
-        if not db.exists():
-            continue
         manifest["roots"][name] = str(root)
-        target = stage / name / "database.sqlite3"
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if target.is_symlink():
-            raise ValueError("Backup database target cannot be a symlink.")
-        connection = sqlite3.connect(target)
-        try:
-            with db.connection() as source:
-                source.backup(connection, pages=256, progress=lambda *_: check())
-        finally:
-            connection.close()
-        target.chmod(0o600)
-        data = target.read_bytes()
-        total = register(
-            manager, manifest, name + "/database.sqlite3", data, 0o600, total
-        )
-        nested = [
-            p
-            for label, p in bound_roots.items()
-            if label != name and p.is_relative_to(root)
-        ]
+        db = DurableStore(root).backend()
+        if db.exists():
+            target = stage / name / "database.sqlite3"
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if target.is_symlink():
+                raise ValueError("Backup database target cannot be a symlink.")
+            connection = sqlite3.connect(target)
+            try:
+                with db.connection() as source:
+                    source.backup(connection, pages=256, progress=lambda *_: check())
+            finally:
+                connection.close()
+            target.chmod(0o600)
+            data = target.read_bytes()
+            total = register(
+                manager, manifest, name + "/database.sqlite3", data, 0o600, total
+            )
+        nested = nested_roots(root, bound_roots)
+        if name in mirrors:
+            # The private checkout is owned by this service, unlike the primary
+            # workspace. Preserve its draft and Git metadata even before a Run.
+            for reference, directory in workspace_entries(root, nested):
+                if not directory and not (root / reference).is_symlink():
+                    total = capture(manager, manifest, stage, name, root, reference, total)
         for folder in (".harness", ".memory"):
             directory = root / folder
             if not directory.exists():
@@ -169,27 +203,17 @@ def _create(manager, row):
                         ".harness/runtime/database",
                         ".harness/leases",
                         ".harness/control",
+                        QUARANTINE,
                     }
                     and not any((Path(parent) / n).is_relative_to(p) for p in nested)
                 ]
                 if any((Path(parent) / n).is_symlink() for n in dirs):
                     raise ValueError("Backup source contains an internal symlink.")
                 for file in files:
-                    if file.endswith(".lock"):
-                        continue
                     reference = (relative / file).as_posix()
-                    with SafeFile(root, reference) as source:
-                        raw, version, mode = source.snapshot(
-                            max_bytes=manager.spec["max_backup_bytes"] - total
-                        )
-                        if (
-                            raw is None
-                            or source.snapshot(max_bytes=len(raw))[1] != version
-                        ):
-                            raise ValueError("Backup input changed during capture.")
-                    member = name + "/attachments/" + reference
-                    total = register(manager, manifest, member, raw, mode, total)
-                    write(stage, member, raw, mode)
+                    if file.endswith(".lock") or reference == QUARANTINE:
+                        continue
+                    total = capture(manager, manifest, stage, name, root, reference, total)
     if business_fingerprint(manager) != business:
         raise ValueError("Service state changed during backup.")
     write(stage, "manifest.json", json.dumps(manifest, sort_keys=True).encode())
@@ -198,6 +222,142 @@ def _create(manager, row):
         raise ValueError("Backup target appeared before publication.")
     os.rename(stage, final)
     return summary(row["id"], manifest)
+
+
+def nested_roots(root, locations):
+    return [p for p in locations.values() if p != root and p.is_relative_to(root)]
+
+
+def in_workspace_inventory(parts):
+    return not sensitive_path(parts) and (
+        parts[0] == ".git"
+        or not (
+            any(part in _EXCLUDED for part in parts)
+            or host_managed_parts(parts)
+            or reserved_alias(parts)
+        )
+    )
+
+
+def workspace_entries(root, nested):
+    """Walk the captured source namespace, never following a workspace symlink."""
+    def fail(error):
+        raise error
+
+    count = 0
+    for parent, dirs, files in os.walk(root, followlinks=False, onerror=fail):
+        check()
+        parent = Path(parent)
+        kept = []
+        directory_names = set(dirs)
+        for name in dirs + files:
+            count += 1
+            if count > 100_000:
+                raise ValueError("Workspace backup inventory exceeds its path limit.")
+            path = parent / name
+            reference = path.relative_to(root)
+            if not in_workspace_inventory(reference.parts) or any(
+                path.is_relative_to(p) for p in nested
+            ):
+                continue
+            directory = name in directory_names and not path.is_symlink()
+            if directory:
+                kept.append(name)
+            yield reference.as_posix(), directory
+        dirs[:] = kept
+
+
+def clean_workspace(control, root, nested, attachments):
+    # Delete stale names before writing, including file/directory replacements.
+    # Unlink symlinks by name; never remove an excluded subtree recursively.
+    prefix = root.relative_to(control)
+    parents = {parent.as_posix() for name in attachments for parent in Path(name).parents}
+    directories = []
+    for reference, directory in workspace_entries(root, nested):
+        if directory:
+            if reference not in parents:
+                directories.append(reference)
+            continue
+        with SafeFile(control, str(prefix / reference)) as entry:
+            info = os.stat(entry.parts[-1], dir_fd=entry.fds[-1], follow_symlinks=False)
+            if reference not in attachments or not stat.S_ISREG(info.st_mode):
+                entry.unlink()
+    for reference in reversed(directories):
+        check()
+        with SafeFile(control, str(prefix / reference)) as entry:
+            entry.verify_binding()
+            try:
+                os.rmdir(entry.parts[-1], dir_fd=entry.fds[-1])
+            except OSError as error:
+                if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                    raise
+            else:
+                os.fsync(entry.fds[-1])
+
+
+def replacement_version(destination, path, raw, *, mirrored):
+    try:
+        with SafeFile(destination, path) as target:
+            if mirrored:
+                info = os.stat(target.parts[-1], dir_fd=target.fds[-1], follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    return None  # The mirror cleanup removes this type conflict.
+            return target.snapshot(max_bytes=replacement_limit(raw))[1]
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        # A symlink or file blocking a mirrored parent is also removed by cleanup.
+        if mirrored and error.errno in {errno.ENOTDIR, errno.ELOOP}:
+            return None
+        raise
+
+
+def prepare_attachments(manager, manifest, source, actual, locations, mirrors, completed):
+    # Stage all replacement bytes and expected versions before the first unlink.
+    staged = {}
+    remaining = manager.spec["max_backup_bytes"]
+    for name, root_str in actual.items():
+        if name in completed:
+            continue
+        root = Path(root_str)
+        destination = manager.store.root if name in mirrors else root
+        if name in mirrors and not is_owned_workspace(destination, root):
+            raise ValueError("Restore workspace mirror is not service-owned.")
+        nested = nested_roots(root, locations)
+        prefix = name + "/attachments/"
+        files = {}
+        for member, entry in manifest["files"].items():
+            if not member.startswith(prefix):
+                continue
+            reference = member[len(prefix):]
+            if reference == QUARANTINE or reference.startswith(QUARANTINE + "/"):
+                continue  # Never recreate quarantine from an older backup.
+            check()
+            raw = read(source, member, remaining)
+            if len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                raise ValueError("Backup member differs from its manifest.")
+            remaining -= len(raw)
+            path = root / reference
+            relative = str(path.relative_to(destination))
+            mirrored = (
+                name in mirrors and in_workspace_inventory(Path(reference).parts)
+                and not any(path.is_relative_to(n) for n in nested)
+            )
+            version = replacement_version(destination, relative, raw, mirrored=mirrored)
+            files[reference] = (relative, raw, version, entry["mode"])
+        staged[name] = (destination, nested, files)
+    return staged
+
+
+def capture(manager, manifest, stage, name, root, reference, total):
+    with SafeFile(root, reference) as source:
+        raw, version, mode = source.snapshot(max_bytes=manager.spec["max_backup_bytes"] - total)
+        if raw is None or source.snapshot(max_bytes=len(raw))[1] != version:
+            raise ValueError("Backup input changed during capture.")
+    member = name + "/attachments/" + reference
+    total = register(manager, manifest, member, raw, mode, total)
+    write(stage, member, raw, mode)
+    return total
 
 
 def register(manager, manifest, name, raw, mode, total):
@@ -230,12 +390,19 @@ def summary(identity, manifest):
 def restore(manager, row, manifest, source):
     if manifest["business"] != business_fingerprint(manager):
         raise ValueError("New business facts prevent restoring this backup.")
-    actual = {
-        name: str(root)
-        for name, root in roots(manager).items()
-        if DurableStore(root).backend().exists()
+    locations = roots(manager)
+    # Older backups only overlaid attachments; do not delete files from a
+    # checkout unless the manifest explicitly covers its visible contents.
+    mirrors = set(manifest.get("workspace_mirrors", ()))
+    databases = {
+        name for name, root in locations.items() if DurableStore(root).backend().exists()
     }
-    if actual != manifest["roots"]:
+    included = databases | mirrors
+    actual = {name: str(root) for name, root in locations.items() if name in included}
+    if actual != manifest["roots"] or any(
+        (name in databases) != (name + "/database.sqlite3" in manifest["files"])
+        for name in actual
+    ):
         raise ValueError(
             "Restore requires the original service workspace relationships."
         )
@@ -257,20 +424,21 @@ def restore(manager, row, manifest, source):
     with ExitStack() as resources:
         for root in sorted(map(Path, actual.values())):
             resources.enter_context(maintenance(root))
-        for name, root_str in actual.items():
-            root = Path(root_str)
-            if name in state["completed"]:
-                continue
+        staged = prepare_attachments(
+            manager, manifest, source, actual, locations, mirrors, state["completed"]
+        )
+        for name, (destination, nested, attachments) in staged.items():
+            root = Path(actual[name])
             check()
-            for member, entry in manifest["files"].items():
-                prefix = name + "/attachments/"
-                if member.startswith(prefix):
-                    write(
-                        root,
-                        member[len(prefix) :],
-                        read(source, member, manager.spec["max_backup_bytes"]),
-                        entry["mode"],
-                    )
+            if name in mirrors:
+                clean_workspace(destination, root, nested, attachments)
+            for path, raw, version, mode in attachments.values():
+                with SafeFile(destination, path, create_parents=True) as file:
+                    file.publish(raw, version, mode)
+            if name not in databases:
+                state["completed"].append(name)
+                write(manager.store.root, journal, json.dumps(state).encode())
+                continue
             target_db = DurableStore(root).backend()
             # Backup API updates the existing inode and preserves SQLite binding contracts.
             origin = source / name / "database.sqlite3"

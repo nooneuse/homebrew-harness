@@ -1,5 +1,5 @@
 from homebrew_harness.runtime.limits import current_limits
-"""Host declarations for one serial workspace and fixed service schedules."""
+"""Host declarations for service workspaces and fixed service schedules."""
 
 from homebrew_harness.configuration import DEFAULT_SHUTDOWN_SECONDS
 
@@ -65,6 +65,8 @@ class ServiceSpec:
     communication: dict = field(default_factory=dict)
     preset: str | None = None
     notifications: dict = field(default_factory=dict)
+    workspace_mode: str = "shared"
+    max_concurrent_works: int = 1
 
     def __post_init__(self):
         from homebrew_harness.runtime.limits import limits_scope
@@ -75,6 +77,12 @@ class ServiceSpec:
     def _validate(self):
         if self.profile not in {"manual", "repository_maintenance"}:
             raise ValueError("Unsupported service profile.")
+        if self.workspace_mode not in ("shared", "isolated"):
+            raise ValueError('workspace_mode must be "shared" or "isolated".')
+        if type(self.max_concurrent_works) is not int or not 1 <= self.max_concurrent_works <= 8:
+            raise ValueError("max_concurrent_works must be an integer in 1..8.")
+        if self.max_concurrent_works > 1 and self.workspace_mode != "isolated":
+            raise ValueError('max_concurrent_works above 1 requires workspace_mode="isolated".')
         if self.preset is not None:
             if self.preset != "self_maintenance":
                 raise ValueError("Unsupported service deployment preset.")
@@ -195,6 +203,10 @@ class ServiceSpec:
             value.pop("preset")  # Keep existing specs and request identities stable.
         if not self.notifications:
             value.pop("notifications")
+        if self.workspace_mode == "shared":
+            value.pop("workspace_mode")
+        if self.max_concurrent_works == 1:
+            value.pop("max_concurrent_works")
         return json.loads(json.dumps(value, allow_nan=False))
 
     def validate_location(self, control):

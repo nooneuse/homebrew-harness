@@ -9,6 +9,7 @@ from homebrew_harness.execution.source_snapshot import snapshot, content_digest
 from homebrew_harness.security.safe_files import SafeFile
 from homebrew_harness.services.delivery.git import GitBackend
 from homebrew_harness.services.protocol import request_key, fingerprint
+from homebrew_harness.services.work_workspaces import workspace_in_use
 
 
 def prepare(manager, row):
@@ -20,12 +21,9 @@ def prepare(manager, row):
     if not manager.spec["git_executable"]:
         raise ValueError("Audits require a fixed host Git executable.")
     with runtime.lock:
-        active = runtime.store.next_work(runtime.id)
         if (
-            active
-            and active["state"] == "in_progress"
-            and manager.store.get(runtime.id).get("operations_phase", "active")
-            == "active"
+            manager.store.get(runtime.id).get("operations_phase", "active") == "active"
+            and workspace_in_use(runtime, Path(runtime.spec.workspace))
         ):
             raise ValueError("Wait for repository writers before auditing.")
         runtime.audit_preparing = True

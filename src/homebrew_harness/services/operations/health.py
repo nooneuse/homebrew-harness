@@ -157,4 +157,5 @@ def snapshot(runtime):
         "decisions": decisions,
         "active_work": meta.get("active_work"),
         "active_run": meta.get("active_run"),
+        "active_works": meta.get("active_works", []),
     }

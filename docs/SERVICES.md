@@ -55,7 +55,11 @@ Unspecified Run defaults inherit the host settings. Explicit `run_defaults` use 
 
 `record_tick` accepts a durable scheduled marker without using a model. `submit_work` additionally requires a `prompt` and queues the fixed host-declared task. Missed intervals coalesce into one trigger. An outstanding scheduled work item prevents another copy from being queued. Trigger acceptance and task completion are reported separately.
 
-One service uses one serial execution workspace in P1. A nonterminal or unfinished native Run retains its ordinary workspace constraint. The service waits for externally owned work instead of stopping it. Set `control_port` in the service specification to choose a fixed local HTTP port; its default is an automatically allocated loopback port.
+By default, Runs use the declared `workspace` (`"workspace_mode": "shared"`) and execute one Work at a time. The service waits for externally owned Runs instead of stopping them. Set `"workspace_mode": "isolated"` to provision a private checkout for each new Work under the control directory. Delivery-backed Work starts at the remote target commit; without delivery, Work starts from a copy of visible files in the declared workspace. Restart reopens the existing checkout, and delivery never synchronizes an isolated Work back into the declared workspace.
+
+In isolated mode, waiting, paused, and blocked Runs free an execution slot, so queued Works can start without waiting for an operator decision or a resume. `max_concurrent_works` defaults to `1` and can be set from `1` to `8`; values above `1` require isolated mode. This limit controls the admission of new Runs for parallel execution. An existing Work can resume without having to queue again.
+
+Set `control_port` to choose a fixed local HTTP port; the default is an automatically allocated loopback port.
 
 ## Observe and submit work
 

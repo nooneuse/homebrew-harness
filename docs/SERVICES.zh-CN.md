@@ -53,7 +53,9 @@ homebrew-harness service --cwd /path/to/private-control start \
 
 `record_tick` 保存周期触发，不调用模型；`submit_work` 还需 `prompt`，将固定宿主任务加入队列。重启错过的多个周期合并为一次补触发，前一周期任务未完成时不重复排队。触发受理与任务完成分别记录。
 
-P1 使用一个串行执行工作区。非终态或未收尾 Run 保留原工作区限制；服务等待外部已有执行，不停止不属于自己的 Run。
+默认使用 `"workspace_mode": "shared"`，在声明的 `workspace` 中逐个执行 Work。服务会等待外部已有执行，不会停止不属于自己的 Run。设置 `"workspace_mode": "isolated"` 后，每个新 Work 会在控制目录下使用独立检出。有交付配置时，以远程目标提交为起点；否则复制声明工作区中的可见文件。重启会重新打开已有检出，交付也不会将隔离 Work 的改动同步回声明的工作区。
+
+隔离模式下，等待人工决定、暂停或阻塞的 Work 不占用执行名额，不会挡住排队的 Work。`max_concurrent_works` 默认为 `1`，可设为 `1` 至 `8`，其中 `2` 至 `8` 仅适用于隔离模式。该设置限制并行接纳的新 Run；已有 Work 恢复后不必重新排队。
 
 ## 观察与提交
 

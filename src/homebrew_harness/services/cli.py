@@ -474,6 +474,58 @@ def submit(service, text, *, priority=0, request_id=None):
     }
 
 
+def _request_refs(service, identities, *, work_id=None, revision=None):
+    from homebrew_harness.contracts import ExecutionRef, RequestRef, SDKError
+
+    from .inbox import DETAILED_REQUESTS_FRAME_ERROR
+
+    wanted = set(identities)
+    found = {}
+
+    def collect(ref):
+        if ref.id in wanted and (revision is None or ref.revision == revision):
+            found[ref.id] = ref
+            wanted.remove(ref.id)
+
+    try:
+        requests = service.requests(work_id)
+    except (ValueError, SDKError) as error:
+        if (
+            str(error) != DETAILED_REQUESTS_FRAME_ERROR
+            and getattr(error, "code", None) != "control_response"
+        ):
+            raise
+    else:
+        for request in requests:
+            collect(request.ref)
+    if wanted:
+        for item in service.inbox(work_id=work_id, include_expired=False)["items"]:
+            ref = item["ref"]
+            if ref["id"] not in wanted:
+                continue
+            target = ref["target"]
+            # Match requests() so discovery through the inbox uses the same
+            # native decision key and frozen batch membership.
+            owner = service.id if target["kind"] == "run" else None
+            collect(RequestRef(
+                ref["id"], ref["revision"], ExecutionRef(target["kind"], target["id"], owner), ref["durable"],
+            ))
+    cursor = 0
+    while wanted and cursor is not None:
+        try:
+            page = service.requests_page(work_id=work_id, cursor=cursor, limit=100)
+        except (ValueError, SDKError) as error:
+            # Only maintenance services have approval pages. Don't require a
+            # (potentially large) service snapshot just to detect that case.
+            if str(error) != "This service has no maintenance profile.":
+                raise
+            break
+        for request in page["items"]:
+            collect(request.ref)
+        cursor = page["next_cursor"]
+    return found
+
+
 def _batch_decisions(args):
     approved = args.approve
     extra = set(args.allow_extra_attempt)
@@ -638,10 +690,13 @@ def operate(service, args, *, inbox_snapshot=None, inbox_requests=None):
         )(args.identity, request_id=args.request_id)
     if args.command == "batch":
         if args.batch_command == "create":
-            return service.batch(
-                [r for r in service.requests() if not args.ids or r.ref.id in args.ids],
-                request_id=args.request_id,
-            )
+            if args.ids is None:
+                return service.batch(service.requests(), request_id=args.request_id)
+            refs = _request_refs(service, args.ids)
+            missing = [identity for identity in args.ids if identity not in refs]
+            if missing:
+                raise ValueError("No current request matches --ids: " + ", ".join(missing))
+            return service.batch([refs[identity] for identity in args.ids], request_id=args.request_id)
         if args.batch_command == "show":
             return service.delivery(args.identity, kind="batches")
         return service.decide_batch(
@@ -775,37 +830,13 @@ def operate(service, args, *, inbox_snapshot=None, inbox_requests=None):
             )
         return getattr(work, args.work_command.replace("-", "_"))()
     if args.command in {"approve", "deny", "answer", "renew-tests", "review-retry"}:
-        request = next(
-            (
-                r
-                for r in service.requests(args.work_id)
-                if r.ref.id == args.request_id and r.ref.revision == args.revision
-            ),
-            None,
-        )
-        if request is None:
-            if service.snapshot().details.get("profile") == "repository_maintenance":
-                cursor = 0
-                while request is None:
-                    page = service.requests_page(
-                        work_id=args.work_id, cursor=cursor, limit=100
-                    )
-                    request = next(
-                        (
-                            r
-                            for r in page["items"]
-                            if r.ref.id == args.request_id
-                            and r.ref.revision == args.revision
-                        ),
-                        None,
-                    )
-                    if page["next_cursor"] is None:
-                        break
-                    cursor = page["next_cursor"]
-        if request is None:
+        ref = _request_refs(
+            service, [args.request_id], work_id=args.work_id, revision=args.revision
+        ).get(args.request_id)
+        if ref is None:
             raise ValueError("Request revision is stale; refresh requests.")
         if args.command == "review-retry":
-            return service.retry_approval_review(request, request_id=args.retry_id)
+            return service.retry_approval_review(ref, request_id=args.retry_id)
         values = {}
         if args.command == "answer":
             values["text"] = args.text
@@ -814,7 +845,7 @@ def operate(service, args, *, inbox_snapshot=None, inbox_requests=None):
         if args.command == "renew-tests":
             values.update(runs=args.runs, seconds=args.seconds)
         return service.decide(
-            request.ref,
+            ref,
             args.command.replace("-", "_"),
             decision_id=args.decision_id,
             **values,

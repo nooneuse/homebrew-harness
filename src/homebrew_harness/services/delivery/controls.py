@@ -3,6 +3,18 @@
 from .batches import DecisionBatches
 
 
+def _runs_quiescent(runtime, conn):
+    from homebrew_harness.storage.durable_runtime import DurableStore
+
+    for work in runtime.store.active_works(runtime.id, connection=conn):
+        run_id = work.get("run_id")
+        workspace = work.get("run_workspace") or runtime.spec.workspace
+        native = DurableStore(workspace).get("runs", run_id) if run_id else None
+        if not native or native["status"] not in {"paused", "blocked"} or not native.get("cleanup_complete"):
+            return False
+    return True
+
+
 def command(delivery, method, payload, request_id):
     runtime, ms = delivery.runtime, delivery.ms
     if method == "batch_create":
@@ -100,19 +112,8 @@ def command(delivery, method, payload, request_id):
                 if set(payload) != {"ci_fix_limit", "ci_fix_warning"}:
                     raise ValueError("CI limits require both an explicit nullable budget and warning threshold.")
                 limits = validate_ci_limits(payload["ci_fix_limit"], payload["ci_fix_warning"])
-            active_execution = False
-            if meta.get("active_run"):
-                rows = runtime.store.runtime.items("service_work")
-                work = next((w for w in rows.values() if w.get("service_id") == runtime.id and w.get("run_id") == meta["active_run"]), None)
-                if work is None:
-                    active_execution = True
-                else:
-                    from homebrew_harness.storage.durable_runtime import DurableStore
-                    native = DurableStore(work["run_workspace"]).get("runs", work["run_id"])
-                    active_execution = not (work.get("pause_requested") and native
-                        and native["status"] in {"paused", "blocked"} and native.get("cleanup_complete"))
             if (meta["state"] != "paused" or meta["scope"] != "all" or delivery.preparing
-                    or active_execution or conn.execute(
+                    or not _runs_quiescent(runtime, conn) or conn.execute(
                         "SELECT 1 FROM records WHERE section='service_jobs_model' AND owner=? "
                         "AND json_extract(value,'$.state') IN ('running','preparing') LIMIT 1",
                         ("service:" + runtime.id,)).fetchone()):

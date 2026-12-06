@@ -3,6 +3,7 @@
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from homebrew_harness.services.operations.runtime import Operations
 from tests.services.communication import test_boundaries as fixture
@@ -17,16 +18,9 @@ class AuditClaim(unittest.TestCase):
     def test_old_queued_audit_gets_deadline_only_when_writer_finishes(self):
         service, did, c = self.managed()
         runtime = service.runtime
-        busy = [True]
-        store = SimpleNamespace(
-            db=runtime.store.db,
-            guard=runtime.store.guard,
-            get=runtime.store.get,
-            next_work=lambda _: {"state": "in_progress"} if busy[0] else None,
-        )
         manager = Operations(
             SimpleNamespace(
-                store=store,
+                store=runtime.store,
                 header=runtime.header,
                 id=runtime.id,
                 spec=runtime.spec,
@@ -54,8 +48,9 @@ class AuditClaim(unittest.TestCase):
                 },
             )
         # Park the real operations worker; claim this isolated owner's queue directly.
-        self.assertIsNone(manager.claim())
-        busy[0] = False
-        claimed = manager.claim()
+        with patch("homebrew_harness.services.operations.runtime.workspace_in_use", return_value=True) as busy:
+            self.assertIsNone(manager.claim())
+            busy.return_value = False
+            claimed = manager.claim()
         self.assertEqual(claimed["state"], "running")
         self.assertGreater(claimed["deadline_at"], time.time() + 1)
