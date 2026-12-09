@@ -144,4 +144,4 @@ Text UI 的普通输入讨论方向，work submit 请求开发，work steer 调�
 
 解释维护闭环：发现 Issue／回复和外部 PR 版本 → 经批准发布问题并讨论不清晰需求 → 接受需求与范围 → 开发并验证 → 开 PR → 跟进 CI／反馈 → 维护者合并 → 核验实际集成并汇报。讨论和复审可多轮进行。Review 不等于 Merge；开发 review、PR merge_ready、delivered 与本地同步是不同阶段。
 
-如实列出请求和限制：一个 Service 使用串行工作区，本身不负责 OS 开机启动；仅在用户要求并授权时配置 systemd／launchd，不承诺未经配置的重启恢复。用已有记录／汇报／健康／恢复入口处理故障。编辑草案不会改变活动服务，按 Service ID 重启会恢复已保存的 ServiceSpec。修改模型分工或政策时使用实际支持的更新／升级入口，否则说明需要受控替换并保留排队工作；不承诺编辑文件后重启会重载全部政策，不修改活跃 SQLite 或静默扩大授权。
+如实列出请求和限制。默认的 `workspace_mode="shared"` 每次执行一个 Work。设置 `workspace_mode="isolated"` 和 `max_concurrent_works` 可让多个 Work 在各自的工作区并发运行。开机启动由宿主操作系统负责。仅在用户要求并授权时配置 systemd／launchd，不承诺未经配置的重启恢复。用已有记录／汇报／健康／恢复入口处理故障。编辑草案不会改变活动服务，按 Service ID 重启会恢复已保存的 ServiceSpec。修改模型分工或政策时使用实际支持的更新／升级入口，否则说明需要受控替换并保留排队工作；不承诺编辑文件后重启会重载全部政策，不修改活跃 SQLite 或静默扩大授权。

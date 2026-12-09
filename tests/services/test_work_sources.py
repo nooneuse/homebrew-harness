@@ -142,7 +142,21 @@ class WorkSourcesTests(unittest.TestCase):
                 )
             return original(agent, proposal, **kw)
 
-        with patch.object(ServiceAgent, "propose", propose):
+        from homebrew_harness.services import work_control
+        command = work_control.command
+        submissions = []
+
+        def interrupt_before_receipt(runtime, method, payload, request_id):
+            if method == "work_apply_recovery":
+                plan = service.store.work(work.id)["recovery_plan"]
+                submissions.append((request_id, plan["execution_id"], payload["revision"]))
+                if len(submissions) == 1:
+                    self.assertIsNone(service.store.runtime.get("executions", plan["execution_id"]))
+                    raise OSError("Interrupted after marking the plan, before acceptance")
+            return command(runtime, method, payload, request_id)
+
+        with (patch.object(ServiceAgent, "propose", propose),
+              patch.object(work_control, "command", side_effect=interrupt_before_receipt)):
             accepted = work.plan_recovery(
                 "Apply a selected branch without starting development.",
                 execute=True,
@@ -158,6 +172,11 @@ class WorkSourcesTests(unittest.TestCase):
                 25,
             )
             service.pause("all")
+        self.assertEqual(len(submissions), 2)
+        self.assertEqual(submissions[0], submissions[1])
+        self.assertEqual(submissions[0][0], "apply-recovery-" + accepted["job_id"])
+        self.assertEqual(service.store.runtime.get("executions", submissions[0][1])["name"], "work_apply_recovery")
+        self.assertIsNone(service.runtime._pending_recovery({"state": "running"}))
         self.assertEqual(service.job(accepted["job_id"])["state"], "completed")
         self.assertNotEqual(
             current["run_workspace"], before.get("run_workspace", str(self.workspace))

@@ -223,6 +223,25 @@ class FlowTests(unittest.TestCase):
             (r for r in service.requests() if r.kind == "delivery_authority"), None
         )
 
+    def test_empty_candidate_records_failure_and_delivery_processes_next_work(self):
+        self.peer.coding_value = "0\n"
+        service = self.start(workspace_mode="isolated")
+        delivery = service.runtime.maintenance.delivery
+        empty = service.work.submit("Keep the existing value.")
+        def preparation_failure():
+            return next((r for r in delivery.rows("changesets")
+                         if r["work_id"] == empty.id and r["state"] == "failed"), None)
+
+        failed = eventually(preparation_failure, 45)
+        self.assertIn("no candidate changes", failed["error_detail"])
+        self.assertIsNone(failed.get("candidate"))
+        self.assertEqual(service.store.get(service.id)["state"], "running")
+        self.peer.coding_value = "2\n"
+        next_work = service.work.submit("Update the value.")
+        eventually(lambda: any(r["work_id"] == next_work.id and r.get("candidate")
+                               for r in delivery.rows("changesets")), 45)
+        self.assertFalse(delivery.finished.is_set())
+
     def test_fixed_candidate_ci_and_host_target_approval(self):
         service = self.start()
         work = service.work.submit("Fix the value regression.")

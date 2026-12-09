@@ -4,7 +4,7 @@ from homebrew_harness.runtime.limits import current_limits
 import json
 import time
 from .maintenance_spec import number
-from .protocol import MAX_FRAME
+from .store import work_decisions_closed
 
 
 def _project(maintenance, value, work_id):
@@ -49,6 +49,10 @@ def _project(maintenance, value, work_id):
             return None, "communication_not_configured"
         c = maintenance.communication.store
         discussion = c.get("discussions", value["discussion_id"])
+        if value["kind"] == "discussion_requirements" and discussion.get("work_id"):
+            work = maintenance.runtime.store.work(discussion["work_id"], store.id)
+            if work_decisions_closed(work):
+                return None, "work_closed"
         if value["basis"] != c.basis(discussion):
             return None, "basis_changed"
         if value["kind"] == "communication_authority" and c.get(
@@ -63,6 +67,8 @@ def _project(maintenance, value, work_id):
         question = value.get("reason", "")
     else:
         work = maintenance.runtime.store.work(value["work_id"], store.id)
+        if value["kind"] in {"work_authority", "work_information"} and work_decisions_closed(work):
+            return None, "work_closed"
         if value["requirements_revision"] != work["requirements_revision"]:
             return None, "requirements_changed"
         arguments = {
@@ -149,13 +155,18 @@ def summary(maintenance):
             return result
 
 
-def page(maintenance, *, work_id=None, cursor=0, limit=20, expired=False):
+def page(maintenance, *, work_id=None, cursor=0, limit=20, expired=False, kinds=None):
     number(cursor, "cursor", 0, 2**63 - 1, integer=True)
     number(limit, "limit", 1, 100, integer=True)
     if type(expired) is not bool:
         raise ValueError("expired must be Boolean.")
     items = []
     after = cursor
+    kind_filter = ""
+    if kinds is not None:
+        if not kinds:
+            return {"items": [], "next_cursor": None}
+        kind_filter = "AND json_extract(value,'$.kind') IN (" + ",".join("?" for _ in kinds) + ") "
     while len(items) <= limit:
         with maintenance.store.db.connection() as conn:
             rows = conn.execute(
@@ -163,7 +174,8 @@ def page(maintenance, *, work_id=None, cursor=0, limit=20, expired=False):
                 "AND rowid>? AND json_extract(value,'$.state')='pending' "
                 "AND (? IS NULL OR json_extract(value,'$.work_id')=?) "
                 "AND (CASE WHEN json_extract(value,'$.expires_at') IS NOT NULL "
-                "AND json_extract(value,'$.expires_at')<=? THEN 1 ELSE 0 END)=? ORDER BY rowid LIMIT 100",
+                "AND json_extract(value,'$.expires_at')<=? THEN 1 ELSE 0 END)=? "
+                + kind_filter + "ORDER BY rowid LIMIT 100",
                 (
                     "service:" + maintenance.store.id,
                     after,
@@ -171,6 +183,7 @@ def page(maintenance, *, work_id=None, cursor=0, limit=20, expired=False):
                     work_id,
                     time.time(),
                     int(expired),
+                    *(kinds or ()),
                 ),
             ).fetchall()
         if not rows:

@@ -113,6 +113,6 @@ service> exit
 
 普通输入讨论方向，work submit 请求开发，work steer 调整活动工作。请求绑定准确对象和版本，通过审批命令决定。exit 断开 UI，detached Service 继续；stop 才关闭。停止后用 `service --cwd CONTROL_DIR start SERVICE_ID --detach` 重启。
 
-Service 发现 Issue 和 PR 版本，多轮讨论不清晰需求，开发已接受的范围内工作，验证候选、开 PR、跟进审查／CI，并观察维护者合并，核验实际集成后完成交付。一个 Service 使用一个串行工作区。
+Service 发现 Issue 和 PR 版本，多轮讨论不清晰需求，开发已接受的范围内工作，验证候选、开 PR、跟进审查／CI，并观察维护者合并，核验实际集成后完成交付。默认的 `workspace_mode="shared"` 每次执行一个 Work。设置 `workspace_mode="isolated"` 和 `max_concurrent_works` 可让多个 Work 在各自的工作区并发运行。
 
 具体配置和控制见 [Services](SERVICES.zh-CN.md)、[Communication](COMMUNICATION.zh-CN.md)、[Delivery](DELIVERY.zh-CN.md) 和[运维](SERVICE_OPERATIONS.zh-CN.md)。工作区 Skill 放在 skills/NAME/SKILL.md，名称与内置项保持不同，冲突名称会被排除，不静默替换内置项。

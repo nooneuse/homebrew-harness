@@ -1,16 +1,52 @@
 """GitHub issue/PR/comment translation and its opaque reconciliation cursor."""
 
 import hashlib
+import json
 import re
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
+
+from homebrew_harness.runtime.limits import current_limits
 from homebrew_harness.platforms.contracts import (
     ObjectRef,
     SourceEvent,
     SourcePage,
     bounded,
 )
+
+
+def github_event(ref, subject, version, content):
+    limit = current_limits().source_record_chars
+
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+    if size(content) > limit:
+        fields = {key: content[key] for key in ("title", "body") if isinstance(content[key], str)}
+
+        # Preserve event identity when equal-length edits differ only in the omitted tail.
+        hashes = {key: hashlib.sha256(text.encode()).hexdigest() for key, text in fields.items()}
+
+        def clipped(length):
+            value = dict(content)
+            for key, text in fields.items():
+                if len(text) > length:
+                    value[key] = text[:length] + f"… [truncated from {len(text)} characters]"
+                    value["metadata"] = {**value["metadata"], key + "_sha256": hashes[key]}
+            return value
+
+        # JSON escaping expands control characters. Size the actual record,
+        # including metadata and markers, before constructing the SourceEvent.
+        low, high = 0, min(limit, max(map(len, fields.values()), default=0))
+        while low < high:
+            mid = (low + high + 1) // 2
+            if size(clipped(mid)) <= limit:
+                low = mid
+            else:
+                high = mid - 1
+        content = clipped(low)
+    return SourceEvent(ref, subject, version, content)
 
 
 def validate_project(value):
@@ -98,7 +134,7 @@ class GithubRepository:
                 "association": row.get("author_association"),
             },
         }
-        return SourceEvent(
+        return github_event(
             ref,
             subject,
             bounded(row.get("updated_at"), "GitHub object version", 100),

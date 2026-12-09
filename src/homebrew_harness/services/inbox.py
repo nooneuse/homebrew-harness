@@ -79,12 +79,11 @@ def _redact_subject(subject, redact_text):
     return redact_text(subject) if isinstance(subject, str) else subject
 
 
-def _item(runtime, request, run_work, redact_text):
+def _item(runtime, request, run_work, redact_text, created_at=None):
     ref, kind = request["ref"], request["kind"]
     args = request.get("arguments") or {}
     title = TITLES.get(kind, kind.replace("_", " ").capitalize())
     question = kind in QUESTIONS
-    created_at = None
     subject = None
     preview = request.get("question") if question else None
     if ref["target"]["kind"] == "service":
@@ -119,10 +118,6 @@ def _item(runtime, request, run_work, redact_text):
     else:
         work_id = run_work["id"] if run_work else None
         subject = run_work.get("subject") if run_work else None
-        if run_work:
-            child = runtime.child_for(run_work)
-            raw = child.run_store.runtime.get("run_requests", ref["id"]) or {}
-            created_at = raw.get("created_at")
         if request.get("tool"):
             title = "Approve " + request["tool"]
     group = "work:" + work_id if work_id else "service"
@@ -193,7 +188,8 @@ def build_inbox(runtime, *, work_id=None, include_expired=False, limit=50, redac
         raise ValueError("include_expired must be Boolean.")
     if work_id is not None:
         text(work_id, "work_id")
-    requests, run_works = runtime.requests_with_work(work_id)
+    timestamps = {}
+    requests, run_works = runtime.native_requests(work_id, timestamps=timestamps)
     items = {}
     now = time.time()
 
@@ -210,13 +206,10 @@ def build_inbox(runtime, *, work_id=None, include_expired=False, limit=50, redac
         if identity not in items:
             target = ref["target"]
             run_work = run_works.get(target["id"]) if target["kind"] == "run" else None
-            item = _item(runtime, {**request, "state": state}, run_work, redact_text)
+            item = _item(runtime, {**request, "state": state}, run_work, redact_text, timestamps.get(identity))
             if item:
                 items[identity] = item
 
-    # The requests list includes active Runs but may only include the first
-    # service page (or fall back to expired service requests). Fill from pages
-    # up to the same bound regardless of the requested display limit.
     for request in requests:
         add(request)
     if runtime.maintenance is not None:

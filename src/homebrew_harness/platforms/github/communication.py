@@ -10,8 +10,8 @@ from homebrew_harness.execution.execution_control import (
     operation_deadline,
     check,
 )
-from homebrew_harness.platforms.contracts import ObjectRef, SourceEvent, digest
-from .repository import validate_project
+from homebrew_harness.platforms.contracts import ObjectRef, digest
+from .repository import github_event, validate_project
 from homebrew_harness.runtime.limits import current_limits
 from homebrew_harness.platforms.effects import publication, tracks_write
 
@@ -128,7 +128,7 @@ class GithubCommunication:
         ref = self.target(subject)
         before = self.details(subject)
         events = []
-        parent = SourceEvent(
+        parent = github_event(
             ref,
             ref,
             str(before.get("updated_at") or digest(before)),
@@ -174,7 +174,7 @@ class GithubCommunication:
                         commit=row.get("commit_id"), review_state=row.get("state")
                     )
                 events.append(
-                    SourceEvent(
+                    github_event(
                         self.reference(
                             "review" if kind == "review" else "comment", identity
                         ),

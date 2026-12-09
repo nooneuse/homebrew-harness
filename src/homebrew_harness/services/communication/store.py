@@ -772,6 +772,10 @@ class CommunicationStore:
             return None
         if work["state"] == "delivered":
             return "work_already_delivered"
+        from homebrew_harness.services.store import work_decisions_closed
+
+        if work_decisions_closed(work):
+            return "work_closed"
         if work.get("changeset_id"):
             from homebrew_harness.services.delivery.store import observed_merge
 
@@ -788,6 +792,8 @@ class CommunicationStore:
     ):
         work = self.ms.get("work", row["work_id"], conn) if row["work_id"] else None
         if unavailable := self.amendment_closed(conn, work):
+            if unavailable == "work_closed":
+                raise boundary_error(ValueError, unavailable, "This Work no longer accepts requirements.")
             message = (
                 "The Work has already been delivered. Consider the feedback separately; this approval cannot reopen it."
                 if unavailable == "work_already_delivered"
@@ -861,8 +867,9 @@ class CommunicationStore:
         return work
 
     def retire_requirements(self, conn, work):
-        """A completed Work has no outstanding approval to amend that Work."""
-        if work["state"] != "delivered":
+        """Retire pending amendments and let their discussions reassess the Work."""
+        reason = self.amendment_closed(conn, work)
+        if reason not in {"work_already_delivered", "work_closed"}:
             return
         for (raw,) in conn.execute(
             "SELECT value FROM records WHERE section='service_decisions' AND owner=? "
@@ -872,7 +879,7 @@ class CommunicationStore:
         ).fetchall():
             decision = json.loads(raw)
             decision.update(state="stale", revision=decision["revision"] + 1,
-                            unavailable_reason="work_already_delivered")
+                            unavailable_reason=reason)
             self.ms.put(conn, "decisions", decision)
             discussion = self.get("discussions", decision["discussion_id"], conn)
             if (discussion.get("work_id") == work["id"] and discussion["state"] == "ready_for_decision"

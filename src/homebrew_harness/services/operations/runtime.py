@@ -353,8 +353,7 @@ class Operations:
                 maintenance = (
                     Maintenance(self.runtime) if previous.finished.is_set() else previous
                 )
-                if maintenance.identity() != meta["binding"]["maintenance"]:
-                    raise ValueError("Maintenance binding changed.")
+                maintenance.verify_binding(meta["binding"]["maintenance"])
                 self._require_parked(self.store.get(self.runtime.id))
                 self.runtime.maintenance = maintenance
                 # Launches can fail or race stop; no business loop runs until commit.

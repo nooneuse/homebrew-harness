@@ -257,7 +257,8 @@ def apply_recovery(store, conn, job, result):
         return "stale"
     work.update(recovery_plan={"job_id": job["id"], "basis": job["input"]["basis"], "text": result["text"],
                                "action":result.get('action'),"execute_requested":job['input'].get('execute_requested',False),
-                               "proposed_at": time.time(), "execution_authorized": False}, revision=work["revision"] + 1)
+                               "proposed_at": time.time(), "execution_revision": work["revision"] + 1,
+                               "execution_authorized": False}, revision=work["revision"] + 1)
     store.db._put(conn, "service_work", work["id"], work)
     store.changed(conn, work["id"])
     return "completed"
@@ -265,7 +266,9 @@ def apply_recovery(store, conn, job, result):
 
 def apply_triage(store, conn, job, result):
     work = store.get("work", job["target"], conn)
-    if work["requirements_revision"] != job["revision"] or work["cancel_requested"]:
+    from .store import work_decisions_closed
+
+    if work["requirements_revision"] != job["revision"] or work_decisions_closed(work):
         return "stale"
     work.update(
         triage=result,

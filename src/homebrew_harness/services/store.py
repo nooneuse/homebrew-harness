@@ -10,6 +10,16 @@ from homebrew_harness.storage.durable_runtime import DurableStore
 from .spec import ServiceSpec, SERVICE_ID, WORK_ID, fingerprint, request_key
 
 
+class WorkQueueFull(ValueError):
+    """The Service cannot admit another outstanding Work yet."""
+
+
+def work_decisions_closed(work):
+    return work.get("cancel_requested") or work.get("state") in {
+        "cancelled", "rejected", "completed", "delivered",
+    }
+
+
 class ServiceStore:
     def __init__(self, root):
         self.runtime = DurableStore(root)
@@ -355,7 +365,7 @@ class ServiceStore:
             ("service:" + service_id,),
         ).fetchone()[0]
         if count >= ServiceSpec(**meta["spec"]).queue_limit:
-            raise ValueError("Service work queue is full.")
+            raise WorkQueueFull("Service work queue is full.")
         self.db._put(conn, "service_work", identity, value)
         return value
 
