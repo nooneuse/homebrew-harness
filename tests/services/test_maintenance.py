@@ -37,10 +37,11 @@ class MaintenanceTests(unittest.TestCase):
         )
         self.addCleanup(self.host.close)
 
-    def start(self, *, sources=False, auto=True, lifetime="attached", **options):
+    def start(self, *, sources=False, auto=True, lifetime="attached", queue_limit=1024, **options):
         spec = ServiceSpec(
             str(self.workspace),
             profile="repository_maintenance",
+            queue_limit=queue_limit,
             sources=(
                 {
                     "name": "project",
@@ -90,6 +91,54 @@ class MaintenanceTests(unittest.TestCase):
 
         self.addCleanup(stop)
         return service
+
+    def test_source_poller_retries_status_read_and_reports_unexpected_exit(self):
+        import sqlite3
+        import threading
+
+        service = self.start(sources=True)
+        runtime = service.runtime
+        get = runtime.store.get
+        fault = threading.Event()
+
+        def read(identity):
+            if threading.current_thread().name == "service-inbox" and not fault.is_set():
+                fault.set()
+                raise sqlite3.OperationalError("Transient read failure")
+            return get(identity)
+
+        with patch.object(runtime.store, "get", side_effect=read):
+            self.assertTrue(fault.wait(5))
+            self.peer.issues = [issue()]
+            eventually(lambda: service.work.list()["items"], 8)
+        eventually(lambda: get(service.id)["runtime_failures"]["inbox:loop"].get("resolved_at"), 5)
+        self.assertFalse(runtime.maintenance.poll_finished.is_set())
+        with patch.object(runtime.maintenance.poll_finished, "is_set", return_value=True):
+            health = service.health()
+            self.assertFalse(health["ready"])
+            self.assertIn("source_poller_stopped", [item["code"] for item in health["issues"]])
+
+    def test_cancel_invalidates_pending_and_legacy_work_authority(self):
+        from homebrew_harness.contracts import SDKError
+
+        service = self.start(auto=False)
+        work = service.work.submit("Await operator authority.")
+        request = eventually(lambda: next(iter(work.requests()), None), 10)
+        ms = service.runtime.maintenance.store
+        original = ms.get("decisions", request.ref.id)
+        work.cancel()
+        self.assertEqual(ms.get("decisions", request.ref.id)["state"], "superseded")
+        with self.assertRaises(SDKError):
+            service.decide(request, "approve")
+        with ms.db.write() as conn:
+            ms.put(conn, "decisions", original)
+        self.assertFalse(work.requests())
+        with self.assertRaises(SDKError):
+            service.decide(request, "approve")
+        with ms.db.write() as conn, self.assertRaisesRegex(ValueError, "no longer accepts"):
+            ms.grant(conn, service.store.work(work.id), original["candidate"], "host_policy")
+        self.assertEqual(work.snapshot().state, "cancelled")
+        self.assertIsNone(service.store.work(work.id)["run_id"])
 
     def test_manual_work_is_triaged_and_host_scope_is_compiled(self):
         service = self.start()

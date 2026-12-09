@@ -86,7 +86,20 @@ class ServiceReview(unittest.TestCase):
             work=lambda identity, service: work,
         )
         runtime.maintenance = SimpleNamespace(store=maintenance, agent=agent)
-        runtime.requests = lambda: [request] if request["state"] == "pending" else []
+        runtime.business_views = lambda: [request] if request["state"] == "pending" else []
+        maintenance.db = Mock()
+        maintenance.db.get.side_effect = lambda section, identity: {
+            **request, "id": request["ref"]["id"], "revision": request["ref"]["revision"],
+            "service_id": runtime.id,
+        } if identity == request["ref"]["id"] else None
+        page = patch("homebrew_harness.services.request_views.page",
+                     side_effect=lambda *_a, **_k: {"items": runtime.business_views(), "next_cursor": None})
+        projection = patch("homebrew_harness.services.request_views.project",
+                           side_effect=lambda *_a: next(iter(runtime.business_views()), None))
+        page.start()
+        projection.start()
+        self.addCleanup(page.stop)
+        self.addCleanup(projection.stop)
         published = []
 
         def dispatch(service, method, payload, identity):
@@ -285,6 +298,7 @@ class ServiceReview(unittest.TestCase):
         from homebrew_harness.services.request_views import project
 
         runtime, request, published, client, _ = self.runtime(["delivery_authority"])
+        request["kind"] = "delivery_authority"
         runtime.workers = Mock()
         maintenance = runtime.maintenance
         maintenance.runtime = runtime
@@ -304,13 +318,13 @@ class ServiceReview(unittest.TestCase):
                   "state": "awaiting_approval", "explicit_publication": True}
         rows = {"decisions": decision, "actions": action, "changesets": {}}
         maintenance.store.get = lambda section, identity: rows[section]
-        runtime.requests = lambda: (
+        runtime.business_views = lambda: (
             [project(maintenance, decision, None)] if request["state"] == "pending" else []
         )
         reviewer = ServiceApprovalReview(runtime)
         self.addCleanup(reviewer.close)
 
-        view, = runtime.requests()
+        view, = runtime.business_views()
         self.assertIs(view["arguments"]["explicit_publication"], True)
         self.assertEqual(view["state"], "pending")
         self.assertIsNone(reviewer.context(view))
@@ -548,6 +562,53 @@ class ServiceRuntimeReview(unittest.TestCase):
         self.assertEqual(next(iter(audits.values()))["state"], "approved")
         service.stop()
         self.assertTrue(service.wait_closed(8))
+
+    def test_manual_backlog_and_unavailable_native_work_do_not_hide_delegation(self):
+        self.configure_review()
+        service = self.start(auto=False)
+        runtime = service.runtime
+        ms = runtime.maintenance.store
+        with runtime.lock, patch.object(runtime, "native_requests", side_effect=OSError("Unreadable workspace")):
+            work = service.work.submit("Fix the documented parser defect.")
+            with ms.db.write() as conn:
+                for index in range(105):
+                    ms.put(conn, "decisions", {
+                        "id": f"manual-{index}", "work_id": work.id, "requirements_revision": 0,
+                        "kind": "work_information", "state": "pending", "revision": 0, "expires_at": None,
+                        "candidate": {"plan": "Please clarify the issue."},
+                    })
+        with patch.object(runtime, "native_requests", side_effect=OSError("Unreadable workspace")):
+            eventually(lambda: work.snapshot().state == "review", 20)
+        self.assertTrue(service.store.work(work.id)["authority"]["origin"].startswith("operator:auto-review-"))
+        self.assertEqual(ms.get("decisions", "manual-104")["state"], "pending")
+
+    def test_formal_reviews_on_first_page_do_not_hide_delegated_comment(self):
+        runtime = SimpleNamespace(core=SimpleNamespace(config=SimpleNamespace(
+            settings=SimpleNamespace(approval_review={"mode": "auto_review", "kinds": ["communication_authority"]})
+        )), maintenance=Mock())
+        reviewer = ServiceApprovalReview(runtime)
+        def view(identity, intent):
+            return {"ref": {"id": identity, "target": {"kind": "service"}}, "state": "pending",
+                    "kind": "communication_authority", "arguments": {"candidate": {"intent": intent}}}
+        manual = view("vote", "approve_review")
+        comment = view("comment", "clarify")
+        with patch("homebrew_harness.services.request_views.page", side_effect=[
+            {"items": [manual], "next_cursor": 7}, {"items": [comment], "next_cursor": None},
+        ]) as page:
+            self.assertEqual(list(reviewer.pending()), [comment])
+        self.assertEqual([call.kwargs["cursor"] for call in page.call_args_list], [0, 7])
+
+    def test_review_scan_failure_still_polls_schedules_in_same_tick(self):
+        service = self.start(auto=False)
+        runtime = service.runtime
+        with runtime.tick_lock, runtime.lock:
+            with (patch.object(runtime.approval_review, "tick", side_effect=OSError("Scan failed")),
+                  patch.object(runtime.store, "poll_schedules", wraps=runtime.store.poll_schedules) as schedules):
+                runtime._tick()
+                schedules.assert_called_once()
+            self.assertFalse(runtime.store.get(runtime.id)["runtime_failures"]["service:approval_review"].get("resolved_at"))
+            runtime._tick()
+            self.assertTrue(runtime.store.get(runtime.id)["runtime_failures"]["service:approval_review"]["resolved_at"])
 
     def test_stop_cancels_review_and_never_publishes_late_approval(self):
         import threading

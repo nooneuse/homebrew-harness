@@ -59,15 +59,16 @@ class CommunicationRuntime:
         self.ms.communication = self.store
         self.store.actor_provider = self.ensure_actor
 
-    def identity(self):
+    def identity(self, *, legacy=False):
         return {
             "policy": fingerprint(self.policy),
             "projects": {
                 digest(scope): {
-                    "identity": identity,
+                    "identity": digest({"connection": identity, "credential": adapter.transport.credential_identity})
+                    if legacy else identity,
                     "publisher_verification": "before_use",
                 }
-                for scope, (_adapter, identity) in self.projects.items()
+                for scope, (adapter, identity) in self.projects.items()
             },
         }
 
@@ -86,7 +87,18 @@ class CommunicationRuntime:
         if scope not in self.projects:
             raise ValueError("Discussion project is not configured.")
         actor = self.projects[scope][0].identity()
-        self.store.actor_ids[scope] = actor
+        if self.store.actor_ids.get(scope) != actor:
+            # Authenticate on first remote use so offline startup stays available.
+            with self.ms.db.write() as conn:
+                meta = self.runtime.store.guard(conn, self.runtime.header)
+                publishers = meta.setdefault("communication_publishers", {})
+                key = digest(scope)
+                if key in publishers and publishers[key] != actor:
+                    raise ValueError("Authenticated communication publisher changed.")
+                if key not in publishers:
+                    publishers[key] = actor
+                    self.ms.db._put(conn, "service_meta", self.runtime.id, meta)
+            self.store.actor_ids[scope] = actor
         return actor
 
     def rows(self, kind, limit=100):

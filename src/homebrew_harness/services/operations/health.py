@@ -51,7 +51,13 @@ def snapshot(runtime):
     from homebrew_harness.services.request_views import summary
     decisions = summary(maintenance) if maintenance else {"actionable": 0, "unavailable": 0, "unavailable_examples": [], "oldest_actionable": None}
     pending = decisions["oldest_actionable"]
-    issues = []
+    unavailable = []
+    native, _ = runtime.native_requests(unavailable=unavailable)
+    native_pending = any(r["state"] == "pending" and
+                         (r.get("expires_at") is None or r["expires_at"] > now)
+                         for r in native)
+    issues = [{"code": "native_requests_unavailable", "target": identity}
+              for identity in unavailable[:10]]
     for row in delivery_blockers:
         denial = None
         if row.get("denied_request_id") and row.get("error") == "delivery_action_denied":
@@ -85,6 +91,9 @@ def snapshot(runtime):
         communication = (
             getattr(maintenance, "communication", None) if maintenance else None
         )
+        if (maintenance and maintenance.poll_finished.is_set() and not maintenance.stop.is_set()
+                and meta["state"] not in {"stopping", "stopped"} and "inbox:loop" not in active_faults):
+            issues.append({"code": "source_poller_stopped", "target": runtime.id})
         for name, worker in (
             ("maintenance", maintenance),
             ("delivery", delivery),
@@ -151,7 +160,7 @@ def snapshot(runtime):
             for r in sources
         ],
         "issues": issues,
-        "waiting_for_operator": bool(decisions["actionable"] or any(
+        "waiting_for_operator": bool(native_pending or decisions["actionable"] or any(
             row["state"] == "publication_attention" or row.get("error") == "delivery_action_denied"
             for row in delivery_blockers)),
         "decisions": decisions,

@@ -32,6 +32,15 @@ class BuiltinSkillsTests(unittest.TestCase):
         self.assertNotIn("PROJECT_PUBLISH_TOKEN", loader.catalog())
         self.assertIn("PROJECT_PUBLISH_TOKEN", loader.load("host-project"))
 
+    def test_hosting_documents_both_workspace_modes_in_each_language(self):
+        repo = Path(__file__).resolve().parents[2]
+        for suffix in (".md", ".zh-CN.md"):
+            for stem in ("docs/HOSTING", "src/homebrew_harness/context/skills/host-project/SKILL"):
+                with self.subTest(stem=stem, suffix=suffix):
+                    body = (repo / (stem + suffix)).read_text()
+                    for setting in ('workspace_mode="shared"', 'workspace_mode="isolated"', 'max_concurrent_works'):
+                        self.assertIn(setting, body)
+
     def test_explicit_python_loader_keeps_its_selected_catalog(self):
         self.assertEqual(dict(SkillLoader(self.root / "missing").skills), {})
         client, requests = fake_client([reply("No implicit skill")])

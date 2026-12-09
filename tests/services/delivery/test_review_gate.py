@@ -5,6 +5,22 @@ from homebrew_harness.services.delivery.review_gate import check
 
 
 class ReviewGate(unittest.TestCase):
+    def test_required_check_accepts_only_completed_passing_conclusions(self):
+        from homebrew_harness.services.delivery.merge_flow import gate
+
+        policy = {"reviewer_ids": [], "required_approvals": 0, "required_checks": ["CI"], "check_app_ids": [9]}
+        feedback = dict(head="h", base="b", source_project="a/b", source_branch="feature",
+                        base_project="a/b", base_branch="main", state="open", draft=False, merged=False)
+        for conclusion in ("success", "neutral", "skipped", "failure", "timed_out", "cancelled", "action_required"):
+            with self.subTest(conclusion=conclusion):
+                check = dict(id="1", head="h", app_id=9, name="CI", status="completed", conclusion=conclusion)
+                result = gate({**feedback, "checks": [check]}, policy)
+                passing = conclusion in {"success", "neutral", "skipped"}
+                self.assertEqual(result["ci_ready"], passing)
+                self.assertEqual(result["failed"], not passing)
+                result = gate({**feedback, "checks": [{**check, "status": "in_progress"}]}, policy)
+                self.assertFalse(result["ci_ready"] or result["failed"])
+
     def test_trusted_request_changes_blocks_current_head_until_new_approval(self):
         policy = {"reviewer_ids": [17], "required_approvals": 1}
         feedback = {

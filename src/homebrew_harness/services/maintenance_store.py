@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .protocol import request_key, fingerprint
 from .maintenance_spec import text, number
+from .store import WorkQueueFull, work_decisions_closed
 
 SECTIONS = {
     "work_progress",
@@ -259,7 +260,17 @@ class MaintenanceStore:
                         },
                         ensure_ascii=False,
                     )
-                    work = self.store.enqueue(conn, self.id, prompt, relation)
+                    try:
+                        work = self.store.enqueue(conn, self.id, prompt, relation)
+                    except WorkQueueFull:
+                        # Commit the processed prefix. Replay from the saved cursor
+                        # after capacity frees up, deduplicating that prefix.
+                        source_id = self.id + ":" + name
+                        saved = self.db._get(conn, "service_sources", source_id) or {"cursor": {}}
+                        self.put(conn, "sources", {**saved, "id": source_id, "name": name,
+                                 "state": "waiting_for_capacity", "next_poll": time.time() + 1,
+                                 "attempts": 0, "error": None})
+                        return
                     work.update(
                         state="new",
                         events=[eid],
@@ -486,6 +497,8 @@ class MaintenanceStore:
         return value
 
     def work_request(self, conn, work, proposal, *, renew=False):
+        if work_decisions_closed(work):
+            raise ValueError("This Work no longer accepts decisions.")
         rid = "request_" + request_key(
             "authority",
             self.id,
@@ -523,6 +536,8 @@ class MaintenanceStore:
         return previous or self.put(conn, "decisions", request)
 
     def grant(self, conn, work, proposal, origin):
+        if work_decisions_closed(work):
+            raise ValueError("This Work no longer accepts decisions.")
         scope = proposal["scope"]
         candidate = (
             self.db._get(conn, "service_changesets", work.get("changeset_id"))
@@ -879,6 +894,20 @@ class MaintenanceStore:
         self.put(conn, "reports", report)
         return {"id": identity, "job_id": job["id"], "accepted": True}
 
+    def cancel_decisions(self, conn, work_id):
+        if self.communication:
+            self.communication.retire_requirements(conn, self.get("work", work_id, conn))
+        rows = conn.execute(
+            "SELECT value FROM records WHERE section='service_decisions' AND owner=? "
+            "AND json_extract(value,'$.work_id')=? AND json_extract(value,'$.state')='pending' "
+            "AND json_extract(value,'$.kind') IN ('work_authority','work_information',"
+            "'delivery_authority','ci_repair','delivery_information')", ("service:" + self.id, work_id),
+        ).fetchall()
+        for raw, in rows:
+            decision = json.loads(raw)
+            decision.update(state="superseded", revision=decision["revision"] + 1)
+            self.put(conn, "decisions", decision)
+
     def decide(self, conn, payload, request_id):
         decision = self.get("decisions", payload["id"], conn)
         if "allow_extra_attempt" in payload and decision["kind"] != "ci_repair":
@@ -901,7 +930,9 @@ class MaintenanceStore:
             if self.delivery is None:
                 raise ValueError("Delivery is not configured.")
             return self.delivery.store.decide(conn, decision, payload, request_id)
-        work = self.store.work(decision["work_id"], self.id)
+        work = self.get("work", decision["work_id"], conn)
+        if work_decisions_closed(work):
+            raise ValueError("This Work no longer accepts decisions.")
         if (
             expired(decision["expires_at"], time.time())
             or decision["requirements_revision"] != work["requirements_revision"]

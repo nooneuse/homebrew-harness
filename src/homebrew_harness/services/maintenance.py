@@ -110,16 +110,31 @@ class Maintenance:
             "sources": {name: source.identity for name, source in self.sources.items()},
         }
 
+    def verify_binding(self, expected):
+        current = self.identity()
+        if current == expected:
+            return
+        if not self.communication or {
+            **current, "communication": self.communication.identity(legacy=True)
+        } != expected:
+            raise ValueError("Service reasoning, skill or source binding changed.")
+        # A matching legacy digest proves the original endpoint and credential.
+        with self.store.db.write() as conn:
+            meta = self.runtime.store.guard(conn, self.runtime.header)
+            if meta["binding"]["maintenance"] != expected:
+                raise ValueError("Maintenance binding changed during migration.")
+            meta["binding"]["maintenance"] = current
+            self.store.db._put(conn, "service_meta", self.store.id, meta)
+
     def poll_loop(self):
         try:
             while not self.stop.wait(0.05):
-                meta = self.runtime.store.get(self.store.id)
-                if meta["state"] == "stopping":
-                    return
-                if meta["state"] == "paused" and meta["scope"] == "all":
-                    continue
                 try:
-                    self.poll_sources()
+                    meta = self.runtime.store.get(self.store.id)
+                    if meta["state"] == "stopping":
+                        return
+                    if meta["state"] != "paused" or meta["scope"] != "all":
+                        self.poll_sources()
                     self.runtime.store.runtime_failure(self.runtime.header, "inbox")
                 except Exception as error:
                     if self.stop.is_set():

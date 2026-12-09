@@ -16,7 +16,7 @@ from homebrew_harness.runs.spec import TERMINAL
 from .control import ControlServer
 from .protocol import validate_method, MAINTENANCE_COMMANDS, MAINTENANCE_QUERIES
 from .spec import ServiceSpec, runtime_binding, fingerprint, request_key
-from .work_workspaces import is_owned_workspace, prepare_work_workspace
+from .work_workspaces import ISOLATED_ROOT, is_owned_workspace, prepare_work_workspace
 
 
 class _RunAdmissionChanged(Exception):
@@ -98,6 +98,7 @@ class ServiceRuntime:
 
         self.approval_review = ServiceApprovalReview(self)
         self.children = {}
+        self.retiring_children = set()
         self.children_closing = False
         self.error = None
         self.start_error = None
@@ -136,10 +137,7 @@ class ServiceRuntime:
                 from .maintenance import Maintenance
 
                 self.maintenance = Maintenance(self)
-                if self.maintenance.identity() != meta["binding"]["maintenance"]:
-                    raise ValueError(
-                        "Service reasoning, skill or source binding changed."
-                    )
+                self.maintenance.verify_binding(meta["binding"]["maintenance"])
             self.server = ControlServer(
                 store.root,
                 self.dispatch,
@@ -391,6 +389,11 @@ class ServiceRuntime:
                     self.store.update(self.header, last_clock=time.time())
                     self.phase_succeeded(phase, meta)
                     heartbeat = time.monotonic()
+                    if self.spec.workspace_mode == "isolated" and meta.get("operations_phase", "active") == "active":
+                        phase = "release_workspaces"
+                        with self.lock:
+                            self._release_finished_children()
+                        self.phase_succeeded(phase, meta)
                 self.error = None
             except Exception as error:
                 self.error = type(error).__name__
@@ -447,6 +450,44 @@ class ServiceRuntime:
                 )
             return self.children[str(workspace)]
 
+    def _release_finished_children(self):
+        # Called under the coordinator lock. Only inspect currently cached private
+        # workspaces, including ones reopened by an offline query.
+        root = self.store.root / ISOLATED_ROOT
+        delivery = self.maintenance and self.maintenance.delivery
+        for child in tuple(self.retiring_children):
+            if child.close(0).resources_closed:
+                self.retiring_children.remove(child)
+        if len(self.children) <= 1 or (delivery and delivery.preparing):
+            return
+        terminal = {"cancelled", "completed", "delivered", "failed", "rejected"}
+        if not delivery:
+            terminal.add("review")
+        for path, child in list(self.children.items()):
+            workspace = Path(path)
+            if not workspace.is_relative_to(root):
+                continue
+            identity = workspace.relative_to(root).parts[0]
+            work = self.store.work(identity, self.id)
+            if (work["state"] not in terminal
+                    or (work.get("workspace_sync") or {}).get("state") in {"pending", "conflict"}):
+                continue
+            if self.work_executions.pending_for(identity):
+                continue
+            if any(not handle.workers.wait(0) for handle in child.runs.owned.values()):
+                continue
+            if work.get("run_id") and work.get("run_workspace") == path:
+                run = child.run_store.get(work["run_id"])
+                if run["status"] not in TERMINAL or not run.get("finalized_at") or not run["cleanup_complete"]:
+                    continue
+                handle = self.handles.get(run["id"])
+                if handle and not handle.workers.wait(0):
+                    continue
+                self._forget_handle(run["id"])
+            if not child.close(0).resources_closed:
+                self.retiring_children.add(child)
+            del self.children[path]
+
     def _handle(self, work):
         with self.lock:
             run_id = work["run_id"]
@@ -478,7 +519,11 @@ class ServiceRuntime:
         meta = self.store.get(self.id)
         if meta["state"] in {"stopping", "stopped"} or meta.get("operations_phase", "active") != "active":
             return
-        self.approval_review.tick()
+        try:
+            self.approval_review.tick()
+            self.phase_succeeded("approval_review", meta)
+        except Exception as error:
+            self.report_failure("service", error, phase="approval_review")
         if meta["state"] == "running":
             self.store.poll_schedules(self.header)
         pending = self._pending_recovery(meta)
@@ -487,12 +532,14 @@ class ServiceRuntime:
             if work is None:
                 if meta.get("active_work"):
                     self.store.update(self.header, active_work=None, active_run=None, active_works=[])
-            elif not self._prepare_recovery(meta, work):
+            elif pending:
+                self._prepare_recovery(pending)
+            else:
                 self._tick_work(meta, work)
             return
 
         if pending:
-            self._prepare_recovery(meta, pending)
+            self._prepare_recovery(pending)
         failures = {}
 
         def note_failure(work, error):
@@ -580,54 +627,55 @@ class ServiceRuntime:
     def _pending_recovery(self, meta):
         # Applying an explicitly requested recovery is preparation, not normal
         # development admission. Paused/reviewed Work must still be reachable.
-        if self.maintenance and meta["state"] == "running":
-            with self.store.db.connection() as conn:
-                pending = conn.execute(
-                    "SELECT value FROM records WHERE section='service_work' AND owner=? "
-                    "AND coalesce(json_extract(value,'$.cancel_requested'),0)=0 "
-                    "AND json_extract(value,'$.recovery_plan.execute_requested')=1 "
-                    "AND json_extract(value,'$.recovery_plan.action') IS NOT NULL "
-                    "AND json_extract(value,'$.recovery_plan.execution_id') IS NULL ORDER BY rowid LIMIT 1",
-                    ("service:" + self.id,),
-                ).fetchone()
-            if pending:
-                return json.loads(pending[0])
+        if not self.maintenance or not self.maintenance.delivery or not self._launching_allowed(meta):
+            return None
+        from .job_contracts import work_context
+
+        with self.store.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT work.value FROM records AS work WHERE work.section='service_work' AND work.owner=? "
+                "AND json_extract(work.value,'$.pause_requested')=1 "
+                "AND coalesce(json_extract(work.value,'$.cancel_requested'),0)=0 "
+                "AND json_extract(work.value,'$.recovery_plan.execute_requested')=1 "
+                "AND json_extract(work.value,'$.recovery_plan.action') IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM records AS receipt WHERE receipt.section='executions' "
+                "AND receipt.key=json_extract(work.value,'$.recovery_plan.execution_id')) ORDER BY work.rowid",
+                ("service:" + self.id,),
+            )
+            for raw, in rows:
+                work = json.loads(raw)
+                plan = work["recovery_plan"]
+                if (plan.get("execution_revision", work["revision"]) == work["revision"]
+                        and plan["job_id"] == (work.get("recovery_request") or {}).get("job_id")
+                        and self.maintenance.store.valid_authority(work)
+                        and plan["basis"] == fingerprint(work_context(self.maintenance.store, work, conn))):
+                    return work
         return None
 
-    def _prepare_recovery(self, meta, work):
-        plan = work.get("recovery_plan") or {}
-        if (
-            self.maintenance
-            and meta["state"] == "running"
-            and plan.get("execute_requested")
-            and plan.get("action")
-            and not plan.get("execution_id")
-        ):
-            from .work_control import command
+    def _prepare_recovery(self, work):
+        from .work_control import command
 
-            request_id = "apply-recovery-" + plan["job_id"]
-            execution_id = self.work_executions.identity(work["id"], request_id)
-            with self.store.db.write() as conn:
-                self.store.guard(conn, self.header)
-                current = self.store.db._get(conn, "service_work", work["id"])
-                if current["revision"] != work["revision"]:
-                    return True
-                current["recovery_plan"]["execution_id"] = execution_id
-                self.store.db._put(conn, "service_work", work["id"], current)
-            command(
-                self,
-                "work_apply_recovery",
-                {
-                    "id": work["id"],
-                    "revision": work["revision"],
-                    "job_id": plan["job_id"],
-                    "start": plan["action"].get("start", False),
-                    "execution": {"mode": "interactive", "wait_seconds": 0},
-                },
-                request_id,
-            )
-            return True
-        return False
+        plan = work["recovery_plan"]
+        request_id = "apply-recovery-" + plan["job_id"]
+        execution_id = self.work_executions.identity(work["id"], request_id)
+        with self.store.db.write() as conn:
+            meta = self.store.guard(conn, self.header)
+            current = self.store.db._get(conn, "service_work", work["id"])
+            if (not self._launching_allowed(meta) or current["revision"] != work["revision"]
+                    or current["recovery_plan"] != plan or current.get("cancel_requested")
+                    or not current.get("pause_requested") or not self.maintenance.store.valid_authority(current)
+                    or plan.get("execution_id") not in (None, execution_id)
+                    or self.store.db._get(conn, "executions", execution_id) is not None):
+                return
+            current["recovery_plan"].update(execution_id=execution_id, execution_revision=work["revision"])
+            self.store.db._put(conn, "service_work", work["id"], current)
+        command(
+            self, "work_apply_recovery",
+            {"id": work["id"], "revision": work["revision"], "job_id": plan["job_id"],
+             "start": plan["action"].get("start", False),
+             "execution": {"mode": "interactive", "wait_seconds": 0}},
+            request_id,
+        )
 
     def _bind_run(self, work, child, run_id):
         return self.store.update_work(
@@ -794,9 +842,8 @@ class ServiceRuntime:
                         self._forget_handle(work["run_id"])
                 return False
             install_context(self, work)
-        if self.maintenance is not None and not self.maintenance.store.valid_authority(
-            work
-        ):
+        if (self.maintenance is not None and not work.get("cancel_requested")
+                and not self.maintenance.store.valid_authority(work)):
             with self.store.db.write() as conn:
                 self.store.guard(conn, self.header)
                 self._request_work_authority(conn, work)
@@ -1065,7 +1112,11 @@ class ServiceRuntime:
         return self.requests_with_work(work_id)[0]
 
     def requests_with_work(self, work_id=None):
-        """Return requests and the Work records used to read their native Runs."""
+        native, run_works = self.native_requests(work_id)
+        business = self.maintenance.requests(work_id) if self.maintenance else []
+        return [*business, *native], run_works
+
+    def native_requests(self, work_id=None, *, unavailable=None, timestamps=None):
         if work_id is not None:
             works = [self.store.work(work_id, self.id)]
         elif self.spec.workspace_mode == "isolated":
@@ -1074,8 +1125,6 @@ class ServiceRuntime:
             work = self.store.next_work(self.id)
             works = [work] if work else []
         requests = []
-        if self.maintenance:
-            requests.extend(self.maintenance.requests(work_id))
         run_works = {}
         for work in works:
             run_id = work.get("run_id")
@@ -1084,13 +1133,20 @@ class ServiceRuntime:
                 or work.get("run_workspace") in work.get("retired_workspaces", ())
             ):
                 continue
-            run_works[run_id] = work
-            requests.extend(
-                r.data()
-                for r in self.child_for(work).requests.list(
-                    target=ExecutionRef("run", run_id)
-                )
-            )
+            try:
+                child = self.child_for(work)
+                rows = child.requests.list(target=ExecutionRef("run", run_id))
+                if timestamps is not None:
+                    for row in rows:
+                        raw = child.run_store.runtime.get("run_requests", row.ref.id) or {}
+                        timestamps[row.ref.id] = raw.get("created_at")
+                requests.extend(row.data() for row in rows)
+                run_works[run_id] = work
+            except Exception:
+                if work_id is not None or (unavailable is None and self.spec.workspace_mode != "isolated"):
+                    raise
+                if unavailable is not None:
+                    unavailable.append(work["id"])
         return requests, run_works
 
     def _local(self, method, payload, request_id):
@@ -1433,6 +1489,8 @@ class ServiceRuntime:
                     target["id"],
                     {**current, **changes, "revision": current["revision"] + 1},
                 )
+            if method == "work_cancel" and self.maintenance:
+                self.maintenance.store.cancel_decisions(conn, target["id"])
             current = self.store.db._get(conn, "service_commands", key)
             self.store.db._put(
                 conn, "service_commands", key, {**current, "result": result}
@@ -1545,7 +1603,6 @@ class ServiceRuntime:
             if method == "requests":
                 from .inbox import bounded_requests
 
-                # Approval review and exact batch lookup use the full internal view.
                 return bounded_requests(self.id, self.requests(payload.get("work_id")))
             if method == "service_inbox":
                 from .inbox import build_inbox
@@ -1624,7 +1681,7 @@ class ServiceRuntime:
             if not self.children_closing:
                 self._pause_active_runs()
                 self.children_closing = True
-            children = list(self.children.values())
+            children = [*self.children.values(), *self.retiring_children]
             reports = [child.close(self.spec.shutdown_seconds) for child in children]
         for child, report in zip(children, reports):
             while not report.resources_closed:

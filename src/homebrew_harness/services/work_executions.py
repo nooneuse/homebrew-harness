@@ -169,6 +169,14 @@ class WorkExecutions:
         with self.lock:
             return list(self.managers.values())
 
+    def pending_for(self, identity):
+        with self.lock:
+            manager = self.managers.get(identity)
+        if manager is None:
+            return False
+        with manager.lock:
+            return any(row["execution_pending"] for row in manager.rows.values())
+
     def active(self, name):
         for manager in self.manager_snapshot():
             with manager.lock:

@@ -125,6 +125,56 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(queued["state"], "approved")
         self.assertIsNone(queued["run_id"])
 
+    def test_unreadable_waiting_work_preserves_healthy_inbox_health_and_slot(self):
+        host, _ = self.host([tool("request_attention", ATTENTION), tool("request_attention", ATTENTION),
+                             reply("Healthy Work completed")])
+        service = self.start(host, max_concurrent_works=2)
+        broken = service.work.submit("Wait for the first answer")
+        self.pending_attention(broken)
+        healthy = service.work.submit("Wait for the second answer")
+        request = self.pending_attention(healthy)
+        runtime = service.runtime
+        child_for = runtime.child_for
+
+        def read(work):
+            if work["id"] == broken.id:
+                raise OSError("Workspace temporarily unavailable")
+            return child_for(work)
+
+        with patch.object(runtime, "child_for", side_effect=read):
+            listing = service.inbox(limit=1)
+            self.assertEqual([item["ref"]["id"] for item in listing["items"]], [request.ref.id])
+            observed = service.health()
+            self.assertTrue(observed["waiting_for_operator"])
+            self.assertIn({"code": "native_requests_unavailable", "target": broken.id}, observed["issues"])
+            self.assertEqual(runtime._active_slots(service.store.active_works(service.id)), 1)
+            service.decide(request.ref, "answer", text="Continue", decision_id="healthy-answer")
+            self.wait_for_work(healthy)
+        self.assertEqual([item["work_id"] for item in service.inbox()["items"]], [broken.id])
+        self.assertNotIn("native_requests_unavailable", [issue["code"] for issue in service.health()["issues"]])
+
+    def test_finished_child_closes_sqlite_anchor_and_reopens_for_history(self):
+        host, _ = self.host([tool("request_attention", ATTENTION), reply("Finished")])
+        service = self.start(host)
+        work = service.work.submit("Pause before completion")
+        request = self.pending_attention(work)
+        runtime = service.runtime
+        row = service.store.work(work.id)
+        path = row["run_workspace"]
+        old = runtime.children[path]
+        self.assertIsNotNone(old.run_store._anchor)
+        with runtime.lock:
+            runtime._release_finished_children()
+            self.assertIs(runtime.children[path], old)
+        host.requests.answer(request.ref, text="Finish", decision_id="finish-child")
+        eventually(lambda: service.store.work(work.id)["state"] == "review" and path not in runtime.children, 30)
+        self.assertTrue(old.wait_closed(5).resources_closed)
+        self.assertIsNone(old.run_store._anchor)
+        with runtime.lock:
+            self.assertEqual(work.result().text, "Finished")
+            self.assertIsNot(runtime.child_for(row), old)
+            self.assertIs(runtime.children[str(runtime.child.workdir)], runtime.child)
+
     def test_waiting_shared_work_keeps_the_next_work_queued(self):
         host, _ = self.host([
             tool("request_attention", ATTENTION), reply("First completed"), reply("Second completed"),

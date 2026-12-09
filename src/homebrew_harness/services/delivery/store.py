@@ -80,7 +80,8 @@ class DeliveryStore:
             self.runtime.store.guard(conn, self.runtime.header)
             current = self.get("changesets", row["id"], conn)
             if (current["revision"] != row["revision"]
-                    or current["candidate"]["commit"] != row["candidate"]["commit"]
+                    or (current.get("candidate") or {}).get("commit") != (row.get("candidate") or {}).get("commit")
+                    or ((diagnose or merge) and not (current.get("candidate") or {}).get("commit"))
                     or current.get("frozen") != row.get("frozen")
                     or current.get("merge")
                     or getattr(self.ms.delivery, "preparing", False)):

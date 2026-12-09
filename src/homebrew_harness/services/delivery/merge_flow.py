@@ -48,11 +48,12 @@ def gate(feedback, spec):
         if old is None or str(version).zfill(30) > str(old[0]).zfill(30):
             latest[key] = version, row
     checks = [item[1] for item in latest.values()]
+    passing = {"success", "neutral", "skipped"}
     failed = any(
-        c["status"] == "completed" and c["conclusion"] != "success" for c in checks
+        c["status"] == "completed" and c["conclusion"] not in passing for c in checks
     )
     ci_ready = set(spec["required_checks"]) <= {c["name"] for c in checks} and all(
-        c["status"] == "completed" and c["conclusion"] == "success" for c in checks
+        c["status"] == "completed" and c["conclusion"] in passing for c in checks
     )
     reviews = review_check(feedback, spec)
     basis = {

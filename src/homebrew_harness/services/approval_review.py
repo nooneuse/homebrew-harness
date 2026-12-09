@@ -51,6 +51,27 @@ class ServiceApprovalReview:
             and not self.requires_operator(view)
         )
 
+    def pending(self):
+        from .request_views import page
+
+        cursor = 0
+        while cursor is not None:
+            batch = page(self.runtime.maintenance, cursor=cursor, kinds=self.config.kinds)
+            yield from (view for view in batch["items"] if self.delegated(view))
+            cursor = batch["next_cursor"]
+
+    def current_request(self, identity, revision):
+        from .request_views import project
+
+        maintenance = self.runtime.maintenance
+        raw = maintenance.store.db.get("service_decisions", identity)
+        if (not raw or raw.get("service_id") != self.runtime.id
+                or raw["state"] != "pending" or raw["revision"] != revision
+                or raw["kind"] not in self.config.kinds):
+            return None
+        view = project(maintenance, raw, None)
+        return view if view and self.delegated(view) else None
+
     def tick(self):
         runtime = self.runtime
         if (
@@ -61,7 +82,7 @@ class ServiceApprovalReview:
             or runtime.store.get(runtime.id)["state"] != "running"
         ):
             return
-        if not any(self.delegated(row) for row in runtime.requests()):
+        if next(self.pending(), None) is None:
             return
         self.running = True
         try:
@@ -77,16 +98,8 @@ class ServiceApprovalReview:
         meta = runtime.store.get(runtime.id)
         if meta["state"] != "running" or runtime.closed:
             return None
-        current = next(
-            (
-                r
-                for r in runtime.requests()
-                if r["ref"] == request["ref"] and r.get("state") == "pending"
-                and not self.requires_operator(r)
-            ),
-            None,
-        )
-        if current is None:
+        current = self.current_request(request["ref"]["id"], request["ref"]["revision"])
+        if current is None or current["ref"] != request["ref"]:
             return None
         maintenance = runtime.maintenance.store
         raw = maintenance.get("decisions", request["ref"]["id"])
@@ -216,9 +229,9 @@ class ServiceApprovalReview:
                     if hasattr(agent, "model_control") else agent.gateway,
                     lambda: agent.base_binding,
                 )
-            for view in runtime.requests():
-                if runtime.closed or self.stop.is_set() or not self.delegated(view):
-                    continue
+            for view in self.pending():
+                if runtime.closed or self.stop.is_set():
+                    break
                 try:
                     context = self.context(view)
                 except (ValueError, OSError, KeyError):
@@ -258,9 +271,7 @@ class ServiceApprovalReview:
     def retry(self, identity, revision, *, conn=None):
         if self.config.mode != "auto_review":
             raise ValueError("Automatic approval review is not enabled.")
-        request = next((r for r in self.runtime.requests()
-                        if r["ref"]["id"] == identity and r["ref"]["revision"] == revision
-                        and self.delegated(r)), None)
+        request = self.current_request(identity, revision)
         if request is None:
             raise ValueError("The approval request is no longer pending or delegated.")
         if self.reviewer is None:

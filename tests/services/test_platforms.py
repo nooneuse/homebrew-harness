@@ -116,6 +116,51 @@ class PlatformTests(unittest.TestCase):
             {w["subject"]["kind"] for w in works}, {"issue", "change_request"}
         )
 
+    def test_large_issue_and_following_issue_fit_one_replayable_page(self):
+        import json
+        from homebrew_harness.runtime.limits import current_limits
+
+        body = '行\n"\t' * 25000
+        self.peer.issues = [{**issue(1, body), "title": "题" * 70000}, issue(2)]
+        source = self.source()
+        page = source.poll({}, Deadline.after(5))
+        self.assertEqual(len(page.events), 2)
+        first = page.events[0].content
+        for field, size in (("title", 70000), ("body", len(body))):
+            self.assertIn(f"truncated from {size} characters", first[field])
+        self.assertLessEqual(len(json.dumps(first, ensure_ascii=False)), current_limits().source_record_chars)
+        self.assertEqual(source.poll({}, Deadline.after(5)).events, page.events)
+        self.peer.issues[0]["body"] = body[:-1] + "!"
+        edited = source.poll({}, Deadline.after(5)).events[0]
+        self.assertEqual(edited.content["body"], first["body"])
+        self.assertNotEqual(edited.data()["key"], page.events[0].data()["key"])
+        self.assertEqual(page.events[1].content["body"], issue(2)["body"])
+        service = self.start()
+        service.pause("all")
+        ms = service.runtime.maintenance.store
+        ms.source_page("project", page, source.scope)
+        self.assertEqual(len(service.work.list()["items"]), 2)
+        self.assertEqual(ms.get("sources", service.id + ":project")["cursor"], page.cursor)
+
+    def test_page_larger_than_queue_commits_prefix_then_replays_without_duplicates(self):
+        service = self.start(queue_limit=2)
+        service.pause("all")
+        ms = service.runtime.maintenance.store
+        self.peer.issues = [issue(n) for n in (1, 2, 3)]
+        source = self.source()
+        page = source.poll({}, Deadline.after(5))
+        for _ in range(2):
+            ms.source_page("project", page, source.scope)
+            self.assertEqual(ms.get("sources", service.id + ":project")["cursor"], {})
+            prefix = service.work.list()["items"]
+            self.assertEqual([w["subject"]["number"] for w in prefix], [1, 2])
+        service.work.get(prefix[0]["id"]).cancel()
+        ms.source_page("project", page, source.scope)
+        self.assertEqual(ms.get("sources", service.id + ":project")["cursor"], page.cursor)
+        self.assertEqual(len(service.work.list()["items"]), 3)
+        self.assertEqual(len(ms.page("events")["items"]), 3)
+        self.assertEqual(len([j for j in ms.page("jobs")["items"] if j["kind"] == "triage"]), 3)
+
     def test_duplicate_feed_does_not_retriage_the_same_object_version(self):
         service = self.start()
         service.pause("all")

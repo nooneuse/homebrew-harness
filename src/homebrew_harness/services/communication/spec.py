@@ -13,7 +13,6 @@ from homebrew_harness.platforms.registry import (
     connection,
     read_credentials_file,
 )
-from homebrew_harness.platforms.contracts import digest
 from homebrew_harness.services.maintenance_spec import number, text
 
 ACTIONS = {"post_comment", "reply_thread", "submit_review"}
@@ -216,8 +215,7 @@ def open_projects(spec, environment, roots):
                     declaration["instance"],
                     declaration["project"],
                 )
-            ] = (adapter, digest(
-                {"connection": identity, "credential": transport.credential_identity}))
+            ] = (adapter, identity)
     except BaseException:
         for adapter, _identity in result.values():
             adapter.close()

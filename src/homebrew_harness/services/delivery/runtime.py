@@ -255,10 +255,8 @@ class Delivery:
                                 "error_info": diagnostic.get("error_info"),
                             },
                         }
-                        if row["state"] == "repair_approved":
-                            self.store.update(
-                                "changesets", row["id"], state="failed", **diagnostic
-                            )
+                        if not (row.get("candidate") or {}).get("commit") or row["state"] == "repair_approved":
+                            self.store.commit_feedback(row, {"state": "failed", **diagnostic})
                         else:
                             self.store.commit_feedback(row, changes, diagnose=True)
                 for action in self.rows("actions", active=True):
@@ -424,12 +422,10 @@ class Delivery:
                 if workspace_in_use(self.runtime, workspace):
                     return
                 workspace = self.runtime.child_for(work).workdir
-                row = self.store.update(
-                    "changesets",
-                    row["id"],
-                    state="preparing",
-                    attempts=row["attempts"] + 1,
-                )
+                # Keep the loop's observation at the revision this attempt owns.
+                row.update(self.store.update(
+                    "changesets", row["id"], state="preparing", attempts=row["attempts"] + 1,
+                ))
                 self.preparing = True
             try:
                 previous = (
