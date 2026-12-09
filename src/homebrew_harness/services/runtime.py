@@ -456,7 +456,11 @@ class ServiceRuntime:
         root = self.store.root / ISOLATED_ROOT
         delivery = self.maintenance and self.maintenance.delivery
         for child in tuple(self.retiring_children):
-            if child.close(0).resources_closed:
+            try:
+                closed = child.close(0).resources_closed
+            except Exception:
+                continue  # Keep ownership and retry the close on the next heartbeat.
+            if closed:
                 self.retiring_children.remove(child)
         if len(self.children) <= 1 or (delivery and delivery.preparing):
             return
@@ -467,24 +471,28 @@ class ServiceRuntime:
             workspace = Path(path)
             if not workspace.is_relative_to(root):
                 continue
-            identity = workspace.relative_to(root).parts[0]
-            work = self.store.work(identity, self.id)
-            if (work["state"] not in terminal
-                    or (work.get("workspace_sync") or {}).get("state") in {"pending", "conflict"}):
-                continue
-            if self.work_executions.pending_for(identity):
-                continue
-            if any(not handle.workers.wait(0) for handle in child.runs.owned.values()):
-                continue
-            if work.get("run_id") and work.get("run_workspace") == path:
-                run = child.run_store.get(work["run_id"])
-                if run["status"] not in TERMINAL or not run.get("finalized_at") or not run["cleanup_complete"]:
+            try:
+                identity = workspace.relative_to(root).parts[0]
+                work = self.store.work(identity, self.id)
+                if (work["state"] not in terminal
+                        or (work.get("workspace_sync") or {}).get("state") in {"pending", "conflict"}):
                     continue
-                handle = self.handles.get(run["id"])
-                if handle and not handle.workers.wait(0):
+                if self.work_executions.pending_for(identity):
                     continue
-                self._forget_handle(run["id"])
-            if not child.close(0).resources_closed:
+                if any(not handle.workers.wait(0) for handle in child.runs.owned.values()):
+                    continue
+                if work.get("run_id") and work.get("run_workspace") == path:
+                    run = child.run_store.get(work["run_id"])
+                    if run["status"] not in TERMINAL or not run.get("finalized_at") or not run["cleanup_complete"]:
+                        continue
+                    handle = self.handles.get(run["id"])
+                    if handle and not handle.workers.wait(0):
+                        continue
+                    self._forget_handle(run["id"])
+                closed = child.close(0).resources_closed
+            except Exception:
+                continue  # Retry this workspace without delaying its siblings.
+            if not closed:
                 self.retiring_children.add(child)
             del self.children[path]
 

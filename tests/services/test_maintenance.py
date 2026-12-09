@@ -207,6 +207,42 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.peer.model_requests, [])
         self.assertEqual(service.work.list()["items"], [])
 
+    def test_full_queue_backs_off_source_requests_and_replays_the_page(self):
+        from homebrew_harness.runtime.limits import limits_scope
+        from homebrew_harness.services.maintenance import Maintenance
+
+        with patch.object(Maintenance, "poll_sources"):
+            service = self.start(sources=True, queue_limit=1)
+            service.pause("all")
+        maintenance = service.runtime.maintenance
+        self.peer.issues = [issue(1), issue(2)]
+        with (
+            limits_scope({"retry_delay_cap_seconds": 3}),
+            patch("homebrew_harness.services.maintenance.time") as clock,
+            patch("homebrew_harness.services.maintenance_store.time", clock),
+        ):
+            now = 1000
+            for attempt, delay in enumerate((1, 2, 3, 3), 1):
+                clock.time.return_value = now
+                maintenance.poll_sources()
+                saved = maintenance.store.get("sources", service.id + ":project")
+                self.assertEqual(saved["state"], "waiting_for_capacity")
+                self.assertEqual(saved["cursor"], {})
+                self.assertEqual((saved["attempts"], saved["next_poll"]), (attempt, now + delay))
+                now += delay
+                clock.time.return_value = now - 0.1
+                maintenance.poll_sources()
+                self.assertEqual(len(self.peer.source_requests), attempt)
+
+            first, = service.work.list()["items"]
+            service.work.get(first["id"]).cancel()
+            clock.time.return_value = now
+            maintenance.poll_sources()
+        saved = maintenance.store.get("sources", service.id + ":project")
+        self.assertEqual(saved["attempts"], 0)
+        self.assertTrue(saved["cursor"])
+        self.assertEqual([w["subject"]["number"] for w in service.work.list()["items"]], [1, 2])
+
     def test_repository_event_replay_keeps_one_work_and_run(self):
         self.peer.issues = [issue()]
         service = self.start(sources=True)

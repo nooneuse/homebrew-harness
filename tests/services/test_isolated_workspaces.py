@@ -175,6 +175,23 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIsNot(runtime.child_for(row), old)
             self.assertIs(runtime.children[str(runtime.child.workdir)], runtime.child)
 
+    def test_unreadable_finished_child_does_not_block_sibling_release(self):
+        host, _ = self.host([reply("First"), reply("Second")])
+        service = self.start(host)
+        runtime = service.runtime
+        works = [service.work.submit(prompt) for prompt in ("First", "Second")]
+        for work in works:
+            self.wait_for_work(work)
+        eventually(lambda: len(runtime.children) == 1, 15)
+        with runtime.lock:
+            broken, healthy = [runtime.child_for(service.store.work(w.id)) for w in works]
+            with patch.object(broken.run_store, "get", side_effect=OSError("Unreadable Run")):
+                runtime._release_finished_children()
+                self.assertIn(str(broken.workdir), runtime.children)
+                self.assertNotIn(str(healthy.workdir), runtime.children)
+            runtime._release_finished_children()
+            self.assertNotIn(str(broken.workdir), runtime.children)
+
     def test_waiting_shared_work_keeps_the_next_work_queued(self):
         host, _ = self.host([
             tool("request_attention", ATTENTION), reply("First completed"), reply("Second completed"),

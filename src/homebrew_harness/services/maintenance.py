@@ -181,6 +181,8 @@ class Maintenance:
                 except Exception as error:
                     if self.stop.is_set():
                         return
+                    if old.get("state") == "waiting_for_capacity":
+                        old = {**old, "attempts": 0}
                     self.store.source_error(
                         name,
                         old,

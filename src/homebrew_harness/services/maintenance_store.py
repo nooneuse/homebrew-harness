@@ -267,9 +267,12 @@ class MaintenanceStore:
                         # after capacity frees up, deduplicating that prefix.
                         source_id = self.id + ":" + name
                         saved = self.db._get(conn, "service_sources", source_id) or {"cursor": {}}
-                        self.put(conn, "sources", {**saved, "id": source_id, "name": name,
-                                 "state": "waiting_for_capacity", "next_poll": time.time() + 1,
-                                 "attempts": 0, "error": None})
+                        attempts = saved.get("attempts", 0) if saved.get("state") == "waiting_for_capacity" else 0
+                        self.put(conn, "sources", {
+                            **saved, "id": source_id, "name": name, "state": "waiting_for_capacity",
+                            "next_poll": time.time() + backoff(attempts), "attempts": attempts + 1,
+                            "error": None, "error_detail": None, "error_info": None,
+                        })
                         return
                     work.update(
                         state="new",
