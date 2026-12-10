@@ -33,8 +33,8 @@ def versions(root, paths, *, pr_snapshot=False):
         return {path: None for path in paths}
     values = {}
     for path in paths:
-        source, relative = evidence_file(root, path, pr_snapshot=pr_snapshot)
         try:
+            source, relative = evidence_file(root, path, pr_snapshot=pr_snapshot)
             values[path] = file_version(source, relative)
         except (OSError, ValueError):
             values[path] = None

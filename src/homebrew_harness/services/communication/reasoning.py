@@ -85,13 +85,14 @@ def work_status(store, job):
 def signature(job, project, binding):
     return {"input": fingerprint(job["input"]), "project": overview_signature(project),
             "model": binding.identity(), "policy": job["input"]["policy_hash"],
-            "prompts": job.get("discussion_prompts", {}).get("signature")}
+            "prompts": job.get("discussion_prompts", {}).get("signature"),
+            **({"evidence_paths": "head_and_base"} if has_pr_snapshot(job) else {})}
 
 
-def valid(record, project, binding, root):
+def valid(record, project, binding, root, *, pr_snapshot=False):
     return bool(record and record["signature"]["project"] == overview_signature(project)
                 and record["signature"]["model"] == binding.identity()
-                and record.get("evidence", {}) == versions(root, record.get("evidence", {})))
+                and record.get("evidence", {}) == versions(root, record.get("evidence", {}), pr_snapshot=pr_snapshot))
 
 
 def acknowledgement(store, job):
@@ -130,7 +131,9 @@ def run(agent, job, project, deadline):
     current = store.job_get(job["id"])
     saved = current.get("discussion_assessment")
     root = agent.code_root() if project is not None else None
-    if valid(saved, project, lead[0], root) and saved["signature"] == sig:
+    if saved and saved["signature"] == sig and valid(
+        saved, project, lead[0], root, pr_snapshot=has_pr_snapshot(job)
+    ):
         plan = saved["plan"]
     else:
         prior_id = job["input"].get("assessment_job_id")
