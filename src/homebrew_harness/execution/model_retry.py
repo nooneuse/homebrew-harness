@@ -31,7 +31,7 @@ class RetryBoundary(AgentError):
 
 
 def retryable(error):
-    return (isinstance(error, ProviderError) and error.kind != "context_overflow") or (
+    return (isinstance(error, ProviderError) and error.transient) or (
         isinstance(error, ModelDeadlineExceeded) and error.source == "request")
 
 

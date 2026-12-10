@@ -125,7 +125,7 @@ class RuntimeLimits:
     workflow_journal_bytes: int = 64 * 1024 * 1024
     workflow_batch_items: int | None = None
     workflow_result_chars: int = 6000
-    workflow_output_attempts: int | None = None
+    workflow_output_attempts: int | None = 3
     workflow_output_warning: int | None = 2
     review_tracked_paths: int | None = None
     input_text_chars: int = 64000

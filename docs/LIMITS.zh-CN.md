@@ -22,7 +22,7 @@
 
 Run 的 Episode 次数／时间窗口用于交接到同一 Run 的下一段，不会因此判定 Work 失败。次数和耗时提醒随进度拉开间隔。单次传输恢复有有限尝试窗口，耗尽后将错误交回所属任务；不会把模型永久标记为不可用。Service job 的后续输入包含上次错误和未提交结果。harness 自身的意外程序错误保留诊断并停止该 job，供检查。
 
-`/review`、`/init` 和普通 Team 成员采用同样的子任务建议默认值，保留 Session 明确设置的调用预算。Workflow 默认继续纠正不符合合同的输出，两次后提供进度观察；`workflow_output_attempts` 可选硬性尝试预算。反馈保留最近输出，并替换旧纠正提示，不反复累积。已接受的 Workflow Schema 仍须满足。
+`/review`、`/init` 和普通 Team 成员采用同样的子任务建议默认值，保留 Session 明确设置的调用预算。Workflow 每步默认最多尝试三次输出，两次无效后提供进度反馈。将 `workflow_output_attempts` 设为整数可调整尝试上限，已有配置中的 `null` 沿用默认值。供应商明确拒答时立即结束该步骤。反馈保留最近输出，并替换旧纠正提示，不反复累积。已接受的 Workflow Schema 仍须满足。
 
 ## 验证方案由模型提出
 
@@ -52,7 +52,7 @@ CI 研判要求分别返回 `classification` 与 `next_action`：前者描述现
 
 缺省字段采用默认值；未知字段、错误类型、负数及非有限数会被拒绝。只有可空预算接受 `null`。次数、模型输出额度、时长和资源配额不再有任意的软件数值天花板；供应商和操作系统仍可能有实际约束。
 
-`auto_compact=true` 默认维护当前工作上下文；`context_chars` 是整理参考容量，模型也可以主动调用 `compact`。可选整理失败保留原历史并返回具体观察，自动重试间隔由 `auto_compact_retry_turns` 配置，手动整理仍可立即执行。显式 `auto_compact=false` 只提醒压力；`hard_context_chars` 单独定义宿主容量边界。供应商确认溢出仍走既有恢复路径。摘要目标、重写次数、读取覆盖和归档窗口均可配置。
+`auto_compact=true` 默认维护当前工作上下文；`context_chars` 是整理参考容量，模型也可以主动调用 `compact`。可选整理失败保留原历史并返回具体观察，自动重试间隔由 `auto_compact_retry_turns` 配置，手动整理仍可立即执行。显式 `auto_compact=false` 只提醒压力；`hard_context_chars` 单独定义宿主容量边界。供应商确认溢出仍走既有恢复路径。摘要请求沿用可见的工具输出预览与归档引用。显式设置 `hard_context_chars` 后，每次发送前按网关序列化后的完整请求检查上限。已有配置仍可包含 `summary_restore_chars`。
 
 ## 保留执行边界的具体理由
 
@@ -163,7 +163,7 @@ CI 研判要求分别返回 `classification` 与 `next_action`：前者描述现
 | `workflow_journal_bytes` | `67108864` |
 | `workflow_batch_items` | `null` |
 | `workflow_result_chars` | `6000` |
-| `workflow_output_attempts` | `null` |
+| `workflow_output_attempts` | `3` |
 | `workflow_output_warning` | `2` |
 | `review_tracked_paths` | `null` |
 | `input_text_chars` | `64000` |

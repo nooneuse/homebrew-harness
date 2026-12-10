@@ -277,6 +277,20 @@ class ProtocolInputContracts(unittest.TestCase):
         self.assertFalse(session.inputs.pending())
         client.chat.completions.create.assert_not_called()
 
+    def test_refusals_survive_streaming_and_length_diagnostics(self):
+        from homebrew_harness.execution.providers import chat_completions, responses
+
+        streamed = chat_completions.streamed([
+            {"choices": [{"delta": {"refusal": "Unable to answer"}}]},
+            {"choices": [{"delta": {}, "finish_reason": "length"}]},
+        ])
+        partial = responses.decode({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+                                    "output": [{"type": "message", "content": [{"type": "refusal"}]}]})
+        filtered = responses.decode({"status": "incomplete", "incomplete_details": {"reason": "content_filter"}})
+        for response in (streamed, partial, filtered):
+            self.assertEqual(response.finish, "refused")
+            self.assertEqual(response.failure().code, "model_response_refused")
+
     def test_incomplete_or_refused_summary_keeps_history(self):
         for reason in ("content_filter", None):
             with self.subTest(reason=reason):

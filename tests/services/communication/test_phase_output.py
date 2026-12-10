@@ -38,6 +38,19 @@ class PhaseOutputs(unittest.TestCase):
         self.assertEqual(len(self.peer.models),2)
         self.assertEqual(self.peer.writes,[])
 
+    def test_assessment_and_reply_ledger_records_keep_service_role(self):
+        service, store, job, _ = self.setup_job()
+        agent = service.runtime.maintenance.agent
+        agent.run(job)
+        calls = []
+        for _, gateway in agent.model_control.contexts.values():
+            ledger = gateway._state.ledger
+            ledger.flush(2)
+            calls.extend((row["role"], row["phase"], row["job_id"])
+                         for row in ledger.records if row["event"] == "request_finished"
+                         and row.get("job_id") == job["id"] and row["purpose"] == "worker")
+        self.assertCountEqual(calls, [("service", phase, job["id"]) for phase in ("assessment", "reply")])
+
     def test_a_new_agent_can_reuse_prepared_stages(self):
         import threading
         from homebrew_harness.services.agent import ServiceAgent

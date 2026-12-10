@@ -39,6 +39,26 @@ class ModelRetries(unittest.TestCase):
         self.assertEqual(asyncio.run(run()).text,'Async done')
         self.assertEqual(attempts,[0,1]);self.assertEqual(self.create.call_count,4)
 
+    def test_permanent_provider_errors_stop_sync_and_async_after_one_call(self):
+        for kind, status in [('authentication', 401), ('authentication', 403), ('quota', 429),
+                             ('invalid_request', 400), ('context_overflow', 400)]:
+            for asynchronous in [False, True]:
+                with self.subTest(kind=kind, status=status, asynchronous=asynchronous):
+                    self.create.reset_mock()
+                    self.create.side_effect = ProviderError(kind, status_code=status)
+                    with self.assertRaises(ProviderError) as caught:
+                        if asynchronous:
+                            asyncio.run(arequest(self.gateway, **self.params))
+                        else:
+                            request(self.gateway, **self.params)
+                    self.assertEqual(caught.exception.kind, kind)
+                    self.assertEqual(self.create.call_count, 1)
+
+    def test_temporary_rate_limit_can_recover(self):
+        self.create.side_effect = [ProviderError('rate_limit', status_code=429), reply('Done')]
+        self.assertEqual(request(self.gateway, **self.params).text, 'Done')
+        self.assertEqual(self.create.call_count, 2)
+
     def test_cancel_after_failure_does_not_retry_old_input(self):
         cancelled=threading.Event()
         def model(**kwargs):

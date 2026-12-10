@@ -68,13 +68,16 @@ def prepare(request, rows, options, capabilities):
 
 def decode(value):
     parts, calls = [], []
+    refused = False
     for item in value.get("output") or []:
         kind = item.get("type")
         if kind == "message":
             for block in item.get("content") or []:
                 if block.get("type") == "output_text":
                     parts.append({"type": "text", "text": block["text"]})
-                elif block.get("type") != "refusal":
+                elif block.get("type") == "refusal":
+                    refused = True
+                else:
                     raise ModelProtocolError("Unsupported Responses content block.")
         elif kind == "function_call":
             call = ToolInvocation(item["call_id"], item["name"], item["arguments"])
@@ -84,7 +87,9 @@ def decode(value):
             raise ModelProtocolError("Server-owned Responses tools are not enabled.")
     status = value.get("status")
     finish = (
-        "incomplete"
+        "refused"
+        if refused or (value.get("incomplete_details") or {}).get("reason") == "content_filter"
+        else "incomplete"
         if status == "incomplete"
         else "failed"
         if status in {"failed", "cancelled"}
@@ -92,12 +97,6 @@ def decode(value):
         if status != "completed"
         else "tool_calls"
         if calls
-        else "refused"
-        if any(
-            b.get("type") == "refusal"
-            for i in value.get("output") or []
-            for b in i.get("content") or []
-        )
         else "completed"
     )
     if len({c.id for c in calls}) != len(calls):

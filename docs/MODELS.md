@@ -20,7 +20,18 @@ General model generation defaults to a maximum of **20,000 output tokens per req
 The default context threshold is 100,000 serialized request characters, not the provider's token context window. Configure `context_chars` for the selected model and workload. Memory selection, Goal checking and benchmark scenarios retain their own limits. Context compaction checks the complete prepared request against this threshold.
 
 
-The default model request deadline is 500 seconds. Session turns, Run episodes and Service maintenance jobs have a 1,500-second deadline; Run and automatic interaction executions have a 10,800-second total deadline. Maintenance jobs allow up to 24 model calls. Workflow defaults to 1,500 seconds and accepts up to 64,000 input characters. Every nested request uses the earlier of its own deadline and the caller's remaining deadline. Explicit host settings retain their configured limits.
+The default model request deadline is 500 seconds. A nested request uses the earlier of its own deadline and the caller’s remaining deadline. Run episodes default to 1,500 seconds. Session turns and Workflow executions report elapsed time at 1,500 seconds by default. Run reports total elapsed time at 10,800 seconds. Workflow accepts up to 64,000 input characters per step.
+
+Service maintenance defaults to `job_seconds: null` and `job_turns: null`, so both hard limits are opt-in. `job_warning_seconds: 1500` reports elapsed job time and `job_call_warning: 40` reports model calls in the current phase. Reasoning can continue after either warning. To cap an unattended job at 1,500 seconds and each phase at 24 model calls, set these fields in the Service spec.
+
+```json
+{
+  "maintenance": {
+    "job_seconds": 1500,
+    "job_turns": 24
+  }
+}
+```
 
 Goal model checks default to 8,000 output tokens and 120 seconds. Context summaries allow 6,000 output tokens, with one 12,000-token retry for incomplete generation; summary length targets are preferences, while complete requests retain their configured context limit. Capacity or invalid-output recovery uses at most two rewrites per compaction; generation retains its existing history coverage limits. Approval review has its own [configuration](APPROVALS.md).
 

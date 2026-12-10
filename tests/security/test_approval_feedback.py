@@ -88,6 +88,37 @@ class ApprovalFeedback(TestCase):
         record = next(iter(reviewer.store.items('approval_reviews').values()))
         self.assertEqual(record['verdict']['decision'], 'human_required')
 
+    def test_refusal_and_repeated_invalid_verdicts_require_a_human(self):
+        for suffix, answers, calls, code in [
+            ('refused', [reply(finish_reason='content_filter')], 1, 'model_response_refused'),
+            ('invalid', [reply('{"decision":"approve"}')] * 3, 3, 'review_output_limit'),
+            ('arguments', [reply(calls=[call(str(i), name='read_review_file', arguments='{')])
+                           for i in range(3)], 3, 'review_output_limit'),
+        ]:
+            with self.subTest(case=suffix):
+                reviewer, client, _ = self.reviewer([*answers, fixture.verdict()])
+                request = {**self.request(), 'id': suffix}
+                published = []
+                reviewer.review(request, self.context(), self.context,
+                                lambda decision, identity: published.append(decision))
+                record = next(r for r in reviewer.store.items('approval_reviews').values()
+                              if r['request_id'] == suffix)
+                self.assertEqual(record['state'], 'human_required')
+                self.assertEqual(record['error_info']['code'], code)
+                self.assertEqual(client.chat.completions.create.call_count, calls)
+                self.assertEqual(published, [])
+
+    def test_successful_evidence_read_restarts_format_correction_budget(self):
+        (self.root / 'guide').write_text('evidence')
+        bad = reply('invalid JSON')
+        read = reply(calls=[call('read', name='read_review_file', arguments='{"path":"guide"}')])
+        reviewer, client, _ = self.reviewer([bad, bad, read, bad, bad, fixture.verdict()],
+                                             config={"mode": "auto_review", "max_turns": 6})
+        published = []
+        self.invoke(reviewer, published)
+        self.assertEqual(published, ['approve'])
+        self.assertEqual(client.chat.completions.create.call_count, 6)
+
     def test_transient_model_error_retries_and_succeeds(self):
         reviewer, client, _ = self.reviewer([])
         answers = iter([ProviderError('server_error', status_code=503), fixture.verdict()])
@@ -103,9 +134,9 @@ class ApprovalFeedback(TestCase):
         self.assertEqual(client.chat.completions.create.call_count, 2)
         self.assertFalse(reviewer.gateway.blocked)
 
-    def test_exhausted_model_attempt_does_not_block_a_new_request(self):
+    def test_permanent_model_error_does_not_block_a_new_request(self):
         reviewer, client, _ = self.reviewer([])
-        answers = iter([ProviderError('authentication', status_code=401)] * 3 + [fixture.verdict()])
+        answers = iter([ProviderError('authentication', status_code=401), fixture.verdict()])
         def model(**kwargs):
             response = next(answers)
             if isinstance(response, Exception):
@@ -115,12 +146,12 @@ class ApprovalFeedback(TestCase):
         published = []
         self.invoke(reviewer, published)
         self.assertEqual(published, [])
-        self.assertEqual(client.chat.completions.create.call_count, 3)
+        self.assertEqual(client.chat.completions.create.call_count, 1)
         context = self.context()
         reviewer.review({**self.request(), 'id': 'new-request'}, context, lambda: context,
                         lambda decision, identity: published.append(decision))
         self.assertEqual(published, ['approve'])
-        self.assertEqual(client.chat.completions.create.call_count, 4)
+        self.assertEqual(client.chat.completions.create.call_count, 2)
 
     def test_final_evidence_change_returns_to_model_for_current_decision(self):
         path = self.root / 'guide.md'

@@ -214,8 +214,10 @@ class ModelResponse:
         from homebrew_harness.runtime.errors import boundary_error
 
         details = {**self.diagnostics, **self.usage.data(), "finish": self.finish}
-        reported_limit = (details.get("provider_finish_reason") in {"length", "max_tokens"}
-                          or details.get("provider_incomplete_reason") == "max_output_tokens")
+        reported_limit = self.finish != "refused" and (
+            details.get("provider_finish_reason") in {"length", "max_tokens"}
+            or details.get("provider_incomplete_reason") == "max_output_tokens"
+        )
         code = "model_output_limit" if reported_limit else "model_response_" + self.finish
         description = ("Model response is incomplete; provider reports an output limit." if reported_limit else
                        "Model response is not a complete result (finish=" + self.finish + ").")

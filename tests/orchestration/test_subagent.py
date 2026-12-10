@@ -142,10 +142,11 @@ class SubagentTests(unittest.TestCase):
             history,
         )
         self.assertEqual(len(conversation(requests[1]["messages"])), 2)
-        self.assertEqual(
-            conversation(requests[1]["messages"])[1],
-            {"role": "user", "content": "Read notes.txt and report a short finding."},
-        )
+        task = "Read notes.txt and report a short finding."
+        intent = next(m for m in requests[1]["messages"] if m.get("name") == "task_intent")
+        self.assertIn(task, intent["content"])
+        self.assertEqual(conversation(requests[1]["messages"])[1]["role"], "user")
+        self.assertNotIn(task, conversation(requests[1]["messages"])[1]["content"])
         self.assertIn(
             "PARENT_ONLY_CONTEXT",
             next(
@@ -244,8 +245,10 @@ class SubagentTests(unittest.TestCase):
                 reply("Combined."),
             ]
         )
-        self.assertEqual(requests[1]["messages"][-1]["content"], "Task A")
-        self.assertEqual(requests[2]["messages"][-1]["content"], "Task B")
+        for request, task in zip(requests[1:3], ("Task A", "Task B")):
+            intent = next(m for m in request["messages"] if m.get("name") == "task_intent")
+            self.assertIn(task, intent["content"])
+            self.assertNotIn(task, request["messages"][-1]["content"])
         self.assertEqual(len(conversation(requests[2]["messages"])), 2)
         self.assertNotIn("Result A", json.dumps(requests[2]["messages"]))
         self.assertEqual(

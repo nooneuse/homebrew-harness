@@ -47,10 +47,10 @@ def decode(value):
     if reason not in {"stop", "tool_calls", "length", "content_filter"}:
         raise ModelProtocolError("Chat response lacks a supported completion proof.")
     finish = (
-        "incomplete"
-        if reason == "length"
-        else "refused"
+        "refused"
         if reason == "content_filter" or message.get("refusal")
+        else "incomplete"
+        if reason == "length"
         else "tool_calls"
         if calls
         else "completed"
@@ -248,6 +248,8 @@ def streamed(events):
         for choice in data.get("choices") or []:
             delta = choice.get("delta") or {}
             message = collected["choices"][0]["message"]
+            if delta.get("refusal"):
+                message["refusal"] = True
             for name in ("content", "reasoning_content"):
                 if delta.get(name):
                     message[name] = message.get(name, "") + delta[name]

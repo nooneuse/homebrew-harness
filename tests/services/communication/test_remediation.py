@@ -37,6 +37,102 @@ class Remediation(unittest.TestCase):
         c.stop.clear()
         return service, did, c
 
+    def claim_pr_round(self, store, did):
+        with store.db.write() as conn:
+            discussion = store.get("discussions", did, conn)
+            discussion["analysis_epoch"] += 1
+            store.put(conn, "discussions", discussion)
+        store.queue_round(discussion, force=True)
+        job = store.ms.claim_job()
+        self.assertTrue(job["input"]["review_id"])
+        return job
+
+    def test_pr_evidence_reuses_both_sides_and_rereads_legacy_checkpoint(self):
+        from homebrew_harness.services.project_context import file_version
+
+        service, did, communication = self.pr(maintenance={"job_turns": 8})
+        store = communication.store
+        job = self.claim_pr_round(store, did)
+        agent = service.runtime.maintenance.agent
+        path = "src/value.py"
+        base_path = "@base/" + path
+        candidate = {"next_step": "wait", "reason": "Both snapshots inspected.",
+                     "alignment": "Fits the agreed scope.", "evidence_paths": [path, base_path]}
+        original = agent.propose
+        reads = []
+
+        def propose(*args, **kwargs):
+            for locator in (base_path, path):
+                page = json.loads(agent.read_code(locator))
+                reads.append((page["path"], page["content"]))
+            return original(*args, **kwargs)
+
+        self.peer.proposals = [candidate, candidate]
+        with patch.object(agent, "propose", propose):
+            result = agent.run(job)
+            self.assertEqual(agent.run(job), result)
+            self.assertEqual(reads, [(base_path, self.peer.base_files[path]), (path, self.peer.files[path])])
+            saved = store.ms.job_get(job["id"])
+            output = saved["phase_outputs"]["combined"]
+            head = agent.code_root()
+            self.assertEqual(output["evidence"], {path: file_version(head, path),
+                                                   base_path: file_version(head.parent / "base", path)})
+            # Even head-matching hashes could come from a base read in the previous format.
+            output["evidence"].pop(base_path)
+            output["signature"].pop("evidence_paths")
+            checkpoint = saved["phase_checkpoints"]["combined"]
+            checkpoint["signature"].pop("evidence_paths")
+            checkpoint["messages"].append({"role": "user", "content": "AMBIGUOUS_LEGACY_OBSERVATION"})
+            store.ms.prepare_job(job, phase_outputs=saved["phase_outputs"],
+                                 phase_checkpoints=saved["phase_checkpoints"])
+            self.assertEqual(agent.run(job), result)
+        self.assertEqual(reads[2:], reads[:2])
+        self.assertNotIn("AMBIGUOUS_LEGACY_OBSERVATION", str(self.peer.models[-1]["messages"]))
+        self.assertEqual(store.ms.job_get(job["id"])["phase_outputs"]["combined"]["calls"],
+                         checkpoint["calls"] + 1)
+
+    def test_reply_retry_reuses_pr_assessment_with_base_evidence(self):
+        from homebrew_harness.services.communication import reasoning
+        from homebrew_harness.services.project_context import build
+        from tests.services.communication.test_reasoning import DiscussionReasoning
+
+        DiscussionReasoning.models(self)
+        service, did, communication = self.pr(model_profile="reply", maintenance={"job_turns": 4})
+        store = communication.store
+        job = self.claim_pr_round(store, did)
+        agent = service.runtime.maintenance.agent
+        agent.job = job
+        project = build(agent.code_root(), service.runtime.spec.communication)
+        agent.binding, agent.gateway = agent.model_control.select(job)
+        execute = agent._execute
+        propose = agent.propose
+
+        def propose_after_read(*args, **kwargs):
+            agent.read_code("@base/src/value.py")
+            return propose(*args, **kwargs)
+
+        def interrupt_reply(*args, stage, **kwargs):
+            if stage == "reply":
+                raise TimeoutError("reply interrupted")
+            return execute(*args, stage=stage, **kwargs)
+
+        self.peer.proposals = [{"next_step": "wait", "reason": "Base inspected.", "alignment": "Fits scope."},
+                               {"communication": None}]
+        with patch.object(agent, "propose", propose_after_read), patch.object(agent, "_execute", interrupt_reply):
+            with self.assertRaisesRegex(TimeoutError, "reply interrupted"):
+                reasoning.run(agent, job, project, deadline=None)
+        saved = store.ms.job_get(job["id"])["discussion_assessment"]
+        self.assertIsNotNone(saved["evidence"]["@base/src/value.py"])
+
+        agent.binding, agent.gateway = agent.model_control.select(job)
+        with patch.object(agent, "_execute", wraps=execute) as retry:
+            result = reasoning.run(agent, job, project, deadline=None)
+        retry.assert_called_once()
+        self.assertEqual(retry.call_args.kwargs["stage"], "reply")
+        self.assertEqual(retry.call_args.kwargs["plan"], saved["plan"])
+        self.assertEqual(result["reason"], "Base inspected.")
+        self.assertEqual(saved["signature"]["evidence_paths"], "head_and_base")
+
     def test_accepted_exclusions_and_source_are_in_run_input(self):
         service, did, c = self.managed()
         row = c.store.get("discussions", did)

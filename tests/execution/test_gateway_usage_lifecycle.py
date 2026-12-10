@@ -51,6 +51,7 @@ class UsageLifecycleTests(Fixture):
         self.addCleanup(lambda:(session.close(),session.wait_closed(5)))
         session.run_user('Answer without verbose output.')
         session.gateway._state.ledger.flush(2)
+        self.assertEqual(session.gateway.summary()['by_role']['lead']['calls'], 1)
         self.assertTrue(session.gateway.summary()['details_enabled'])
         self.assertTrue((self.root/session.gateway.summary()['ledger']).exists())
 

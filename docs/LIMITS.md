@@ -22,7 +22,7 @@ Progress thresholds are observations. By default the model decides whether to co
 
 Run Episode call/time windows yield another Episode of the same Run. They do not fail the Work. Count and elapsed-time notices are spaced further apart as work continues. A bounded transport recovery window returns the error to the owning conversation or job; it does not disable future calls to that model. Service job retries include the previous error and unapplied result in the next input. Unexpected harness program errors retain their diagnostic and stop that job for inspection.
 
-`/review`, `/init` and ordinary Team members use the same advisory subtask defaults; an explicitly selected Session call budget is retained. Workflow output corrections continue by default, with progress feedback after two invalid results; `workflow_output_attempts` selects a hard attempt budget. Feedback contains the latest output and replaces the previous correction instead of accumulating repeated instructions. The accepted workflow schema remains required.
+`/review`, `/init` and ordinary Team members use the same advisory subtask defaults; an explicitly selected Session call budget is retained. Workflow steps allow three output attempts by default, with progress feedback after two invalid results. Set `workflow_output_attempts` to an integer to change the attempt budget. Saved `null` values use the default. An explicit provider refusal ends the step immediately. Feedback contains the latest output and replaces the previous correction instead of accumulating repeated instructions. The accepted workflow schema remains required.
 
 ## Validation is a model proposal
 
@@ -52,7 +52,7 @@ Use `runtime_limits` in the external interaction JSON or `RunSpec`, or pass `--r
 
 The file remains outside the workspace. Missing fields use defaults; unknown fields, invalid types, negative values and non-finite numbers are rejected. `null` is accepted only by optional budgets. There is no arbitrary upper software ceiling on counts, model output tokens, durations or resource quotas. The selected provider and operating system may impose their own real limits.
 
-`auto_compact=true` maintains the working context by default, using `context_chars` as a reference target. The model can also call `compact`. Failed optional reduction retains history with a diagnostic and a configurable automatic retry interval; it does not claim a summary was accepted. Explicit `auto_compact=false` keeps pressure advisory only. `hard_context_chars` separately selects a local capacity boundary. Confirmed provider overflow uses the existing recovery path. Summary targets, rewrites, read coverage and archive windows are configurable.
+`auto_compact=true` maintains the working context by default, using `context_chars` as a reference target. The model can also call `compact`. Failed optional reduction retains history with a diagnostic and a configurable automatic retry interval; it does not claim a summary was accepted. Explicit `auto_compact=false` keeps pressure advisory only. `hard_context_chars` separately selects a local capacity boundary. Confirmed provider overflow uses the existing recovery path. Summary requests use the visible tool output preview and archive reference. The gateway checks each prepared summary request against an explicit `hard_context_chars`. Existing configurations may still contain `summary_restore_chars`.
 
 ## Execution boundaries retained
 
@@ -163,7 +163,7 @@ The complete programmatic reference is `RuntimeLimits` in `homebrew_harness.runt
 | `workflow_journal_bytes` | `67108864` |
 | `workflow_batch_items` | `null` |
 | `workflow_result_chars` | `6000` |
-| `workflow_output_attempts` | `null` |
+| `workflow_output_attempts` | `3` |
 | `workflow_output_warning` | `2` |
 | `review_tracked_paths` | `null` |
 | `input_text_chars` | `64000` |

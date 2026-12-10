@@ -20,7 +20,18 @@ Session、Run、Service、Workflow、团队与 subagent 的常规模型生成，
 默认上下文阈值为序列化请求的 100,000 个字符，并非提供商的 token 上下文窗口。可根据模型能力和任务设置 `context_chars`。Memory 筛选、Goal 检查与 benchmark 场景保留各自的独立限制。上下文压缩按完整装配请求检查该阈值。
 
 
-模型请求默认上限为 500 秒。Session turn、Run episode 和 Service maintenance job 默认上限为 1500 秒；Run 和自动交互执行的总时长默认为 10800 秒。Maintenance job 最多调用模型 24 轮。Workflow 默认上限为 1500 秒，接受最多 64000 个输入字符。嵌套请求以自身截止时间与调用者剩余时间中更早到期者为准。显式宿主设置仍按其配置执行。
+模型请求的默认截止时间为 500 秒。嵌套请求以自身截止时间与调用方截止时间中较早者为准。Run episode 默认限时 1500 秒。Session turn 和 Workflow 默认在经过 1500 秒时提醒，Run 的总时长提醒默认为 10800 秒。Workflow 每步最多接受 64000 个输入字符。
+
+Service 维护作业的 `job_seconds` 和 `job_turns` 默认均为 `null`，硬上限需要显式配置。`job_warning_seconds` 默认在作业经过 1500 秒时提醒，`job_call_warning` 默认在当前阶段调用模型 40 次时提醒。触发提醒后作业仍可继续。下面的 Service 配置片段将无人值守作业限制为 1500 秒，每个推理阶段最多调用模型 24 次。
+
+```json
+{
+  "maintenance": {
+    "job_seconds": 1500,
+    "job_turns": 24
+  }
+}
+```
 
 Goal 模型检查默认允许 8000 个输出 token、120 秒。上下文摘要首次允许 6000 个输出 token，生成不完整时仅重试一次，放宽到 12000；摘要长度目标是偏好，完整请求仍受配置的上下文容量约束。容量或无效输出补救在每次压缩中最多重写两次，历史覆盖边界保持原值。自动审批使用独立的[配置](APPROVALS.zh-CN.md)。
 

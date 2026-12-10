@@ -15,6 +15,9 @@ from homebrew_harness.security.safe_files import (
 from .file_iteration import FileWalk
 from homebrew_harness.security.file_visibility import assert_visible, visible
 
+SEARCH_OUTPUT_CHARS = 16_000
+SEARCH_EXCERPT_CHARS = 256
+
 QUERY_TOOLS = {"search_text", "git_status", "git_diff"}
 
 
@@ -28,6 +31,7 @@ def search_text(text, *, workdir, pattern="**/*", limit=50):
         raise ValueError("Search needs a literal string and a limit between 1 and 100.")
     walk = FileWalk(workdir, pattern)
     found, skipped, total, reason = [], 0, 0, None
+    match_chars = 0
     for path in walk:
         check()
         try:
@@ -60,16 +64,20 @@ def search_text(text, *, workdir, pattern="**/*", limit=50):
             offset += len(raw_line)
             column = value.find(text)
             if column >= 0:
-                start = max(0, column - 200)
-                found.append(
-                    {
-                        "path": path,
-                        "line": line,
-                        "column": column + 1,
-                        "offset": line_offset,
-                        "text": value[start : start + 1000],
-                    }
-                )
+                start = max(0, column - min(64, max(0, SEARCH_EXCERPT_CHARS - len(text))))
+                match = redact({
+                    "path": path,
+                    "line": line,
+                    "column": column + 1,
+                    "offset": line_offset,
+                    "text": value[start : start + SEARCH_EXCERPT_CHARS],
+                })
+                match["text"] = match["text"][:SEARCH_EXCERPT_CHARS]
+                match_chars += len(json.dumps(match, ensure_ascii=False)) + 2
+                if match_chars > SEARCH_OUTPUT_CHARS:
+                    reason = "output_limit"
+                    break
+                found.append(match)
                 if len(found) == limit:
                     reason = "match_limit"
                     break
@@ -78,21 +86,20 @@ def search_text(text, *, workdir, pattern="**/*", limit=50):
         if total >= current_limits().query_total_bytes:
             reason = "byte_limit"
             break
-    return json.dumps(
-        redact(
-            {
-                "matches": found,
-                "truncated": bool(reason)
-                or walk.truncated
-                or bool(skipped or walk.skipped),
-                "skipped_files": skipped + walk.skipped,
-                "stop_reason": reason
-                or walk.reason
-                or ("unreadable_file" if skipped else None),
-            }
-        ),
-        ensure_ascii=False,
-    )
+    result = {
+        "matches": found,
+        "truncated": bool(reason or walk.truncated or skipped or walk.skipped),
+        "skipped_files": skipped + walk.skipped,
+        "stop_reason": reason or walk.reason or ("unreadable_file" if skipped else None),
+    }
+    while True:
+        if result["stop_reason"] == "output_limit":
+            result["hint"] = "Narrow the path glob with the pattern argument."
+        encoded = json.dumps(result, ensure_ascii=False)
+        if len(encoded) <= SEARCH_OUTPUT_CHARS:
+            return encoded
+        found.pop()
+        result.update(truncated=True, stop_reason="output_limit")
 
 
 def _visible(root, path):
