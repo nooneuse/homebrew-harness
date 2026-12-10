@@ -473,7 +473,7 @@ def _agent_loop(
                     if team_member
                     else "subagent"
                     if subagent
-                    else "lead",
+                    else None,
                     task_id=assignment.id if assignment else None,
                     model=model,
                     messages=compactor.model_messages(messages, tools),

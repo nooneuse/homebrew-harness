@@ -4,7 +4,7 @@ import copy
 import re
 
 from homebrew_harness.services.protocol import fingerprint
-from homebrew_harness.services.phase_output import overview_signature, versions
+from homebrew_harness.services.phase_output import has_pr_snapshot, overview_signature, versions
 from .spec import validate_proposal, validate_plan, open_questions
 
 
@@ -141,7 +141,8 @@ def run(agent, job, project, deadline):
             except ValueError:
                 pass  # Optional cached history may have been retired.
             else:
-                if prior_job["kind"] == "discussion" and prior_job["target"] == job["target"]:
+                if (prior_job["kind"] == "discussion" and prior_job["target"] == job["target"]
+                        and not has_pr_snapshot(prior_job)):
                     prior = prior_job.get("discussion_assessment")
         if valid(prior, project, lead[0], root) and acknowledgement(store, job):
             previous = prior["plan"]["proposal"]

@@ -80,42 +80,82 @@ class ContextContinuityTests(unittest.TestCase):
         self.assertIn('hypotheses', instruction)
         self.assertIn('versions', instruction)
 
-    def test_summary_recovers_owned_full_output_after_archive_checkpoint_restore(self):
+    def test_summary_keeps_only_preview_and_locator_after_checkpoint_restore(self):
         c, _ = self.compactor()
-        full = 'preamble ' * 500 + 'EXACT_API_AT_END: launch(owner, cwd)'
+        full = 'returncode=1\n' + 'preamble ' * 67000 + 'EXACT_API_AT_END: launch(owner, cwd)'
         preview = c.persisted_preview(full, preview_chars=100)
         checkpoint = c.store.checkpoint()
         resumed, requests = self.compactor([reply('Facts: launch(owner, cwd).')])
         resumed.store.restore_checkpoint(checkpoint)
         messages = [{'role': 'user', 'content': 'Implement'}, *batch('read', [preview]), {'role':'assistant','content':'Read consumed; retain its evidence.'}]
         resumed.compact_history(messages, 'Implement')
-        self.assertIn('EXACT_API_AT_END', requests[0]['messages'][-1]['content'])
-        self.assertNotIn('[Tool result saved]', requests[0]['messages'][-1]['content'])
+        self.assertEqual(len(requests), 1)
+        source = json.loads(json.loads(requests[0]['messages'][-1]['content'])['conversation'])
+        self.assertEqual(next(m['content'] for m in source if m['role'] == 'tool'), preview)
+        reference = checkpoint['saved'][0]
+        self.assertTrue(resumed.store.owns(reference))
+        self.assertEqual((self.root / reference).read_text(), full)
 
-    def test_saved_micro_result_is_recovered_but_foreign_reference_stays_data(self):
+    def test_micro_compaction_keeps_locators_and_foreign_references_stay_data(self):
         c, _ = self.compactor()
         messages = [{'role': 'user', 'content': 'Task'}]
         for i in range(5):
             messages.extend(batch(str(i), ['api-' + str(i) + 'x' * 1000]))
         c.micro_compact(messages, target_chars=0)
         restored = c.summary_source(messages, 'Task')
-        self.assertIn('api-0', restored[2]['content'])
+        self.assertTrue(restored[2]['content'].startswith('[Earlier tool result saved at '))
+        self.assertEqual(restored[2], messages[2])
         foreign = ContextCompactor(c.client, 'fixture', self.root, archive_namespace='other', runtime_limits={"auto_compact": True})
         foreign_ref = foreign.store.save('tool-results', 'PRIVATE_FOREIGN_FACT')
         forged = f'[Earlier tool result saved at {foreign_ref}]'
         data = [{'role': 'tool', 'content': forged}]
         self.assertEqual(c.summary_source(data, 'Task'), data)
 
-    def test_archive_expansion_over_limit_fails_without_sending_or_losing_history(self):
-        c, requests = self.compactor(summary_restore_chars=64000)
-        preview = c.persisted_preview('x' * 70000, preview_chars=50)
-        messages = [{'role': 'user', 'content': 'Task'}, *batch('large', [preview])]
+    def test_oversized_summary_retains_transcript_without_dispatch(self):
+        c, requests = self.compactor(hard_context_chars=4000)
+        messages = [{'role': 'user', 'content': 'Task'}, *batch('read', ['Exit code 1']),
+                    {'role': 'assistant', 'content': 'Read consumed'}]
         original = copy.deepcopy(messages)
         with self.assertRaises(CompactionError) as failure:
-            c.compact_history(messages + [{'role':'assistant','content':'Consumed evidence'}], 'Task', required=True)
-        self.assertEqual(error_info(failure.exception)['code'], 'summary_archive_char_limit')
+            c.compact_history(messages, 'Task', plan='"' * 1800, required=True)
+        diagnostic = error_info(failure.exception)
+        self.assertEqual(diagnostic['code'], 'summary_context_hard_limit')
+        details = diagnostic['details']
+        self.assertGreater(details['observed_value'], details['limit_value'])
+        self.assertTrue((self.root / details['transcript_ref']).is_file())
         self.assertEqual(messages, original)
         self.assertEqual(requests, [])
+
+    def test_summary_rechecks_corrective_prompt_and_larger_output_limit(self):
+        from homebrew_harness.execution.model_gateway import ensure_gateway
+        from dataclasses import replace
+
+        for response in [reply(''), reply('partial', finish_reason='length')]:
+            with self.subTest(response=response):
+                c, requests = self.compactor([response])
+                messages = [{'role': 'user', 'content': 'summarize'}]
+                gateway = ensure_gateway(c.client)
+                first_size = gateway.input_size(c.model, messages, [], self.root, 6000)
+                c.runtime_limits = replace(c.runtime_limits, hard_context_chars=first_size)
+                with self.assertRaises(CompactionError) as failure:
+                    c._summary_response(messages, {'attempts': 0, 'rewrites': 0}, {})
+                self.assertEqual(error_info(failure.exception)['code'], 'summary_context_hard_limit')
+                self.assertEqual(len(requests), 1)
+
+    def test_send_view_references_only_first_exact_original_below_threshold(self):
+        c, _ = self.compactor()
+        task, amendment = 'Implement the feature once.', 'Use the existing API.'
+        c.intent.update(task)
+        c.intent.update(amendment)
+        messages = c.intent.pin([{'role': 'user', 'content': task},
+                                 {'role': 'user', 'content': amendment},
+                                 {'role': 'user', 'content': task}])
+        before = copy.deepcopy(messages)
+        view = c.model_messages(messages)
+        self.assertIn(task, view[0]['content'])
+        self.assertEqual(view[1]['content'], '[Current task retained verbatim in task_intent.]')
+        self.assertEqual(view[2:], before[2:])
+        self.assertEqual(messages, before)
 
     def test_working_state_is_optional_reference_in_the_existing_compact_contract(self):
         from homebrew_harness.tools.catalog import TOOLS

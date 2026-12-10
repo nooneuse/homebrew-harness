@@ -310,6 +310,8 @@ class ModelWorkflowRunner:
 
     @staticmethod
     def result(response, schema):
+        if response.finish == "refused":
+            raise response.failure(WorkflowError, "Workflow step refused by the provider.")
         value = response.text
         diagnostic = None
         from homebrew_harness.execution.model_protocol import ModelProtocolError
@@ -752,11 +754,11 @@ class ExecutionState:
 
     async def _agent(self, key, prompt, schema, validator, label, phase):
         self.progress("agent", label=label, phase=phase, status="started")
-        import itertools
-        from homebrew_harness.runtime.limits import advisory
+        from homebrew_harness.runtime.limits import RuntimeLimits, advisory
         original_prompt = prompt
         limits = current_limits()
-        for attempt in itertools.count():
+        attempt_limit = limits.workflow_output_attempts or RuntimeLimits.workflow_output_attempts
+        for attempt in range(attempt_limit):
             try:
                 output = await self._request(prompt, schema, label)
             except WorkflowError:
@@ -775,7 +777,7 @@ class ExecutionState:
                 )
                 self.progress("agent", label=label, phase=phase, status="done")
                 return value
-            if limits.workflow_output_attempts is not None and attempt + 1 >= limits.workflow_output_attempts:
+            if attempt + 1 == attempt_limit:
                 break
             self.progress("agent", label=label, phase=phase, status="retry")
             prompt = original_prompt + "\nYour previous response was incomplete or failed validation. Return a complete concise answer and, when specified, valid JSON matching the schema."
@@ -788,7 +790,7 @@ class ExecutionState:
                 prompt += "\nPrevious response diagnostic: " + json_text(output.error_info)
             if len(prompt) > self.runtime.limits.max_input_chars:
                 raise boundary_error(WorkflowError, "workflow_input_limit", "Corrective step input exceeds the host character limit.", limit_name="max_input_chars", limit_value=self.runtime.limits.max_input_chars, observed_value=len(prompt), unit="characters")
-        error = WorkflowError("Workflow step exhausted the explicit workflow_output_attempts budget without valid output.")
+        error = WorkflowError(f"Workflow step returned invalid output on all {attempt_limit} attempts (workflow_output_attempts).")
         if output.error_info:
             annotate_error(error, code=output.error_info["code"], **output.error_info["details"])
         else:

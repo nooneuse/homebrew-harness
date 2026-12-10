@@ -784,9 +784,9 @@ class CompactionTests(unittest.TestCase):
             json.loads(history[-2]["content"])["result"], "Child conclusion."
         )
         self.assertIn("Compacted", conversation(requests[3]["messages"])[1]["content"])
-        self.assertEqual(
-            conversation(requests[4]["messages"])[0]["content"], "PARENT_ONLY_CONTEXT"
-        )
+        parent_input = requests[4]["messages"]
+        self.assertIn("PARENT_ONLY_CONTEXT", next(m["content"] for m in parent_input if m.get("name") == "task_intent"))
+        self.assertNotIn("PARENT_ONLY_CONTEXT", conversation(parent_input)[0]["content"])
 
 
 if __name__ == "__main__":

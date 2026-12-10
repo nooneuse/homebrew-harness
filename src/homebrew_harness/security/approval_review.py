@@ -24,6 +24,9 @@ from homebrew_harness.security.data_boundary import redact
 from .review_evidence import ReviewEvidence, EvidenceLimitReached, PAGE_CHARACTERS, FILE_BYTES
 from homebrew_harness.execution.model_gateway import ModelDeadlineExceeded
 from homebrew_harness.execution.model_protocol import ProviderError, ModelOutputError
+from homebrew_harness.execution.model_retry import retryable, wait_retry
+
+REVIEW_OUTPUT_ATTEMPTS = 3
 
 _REQUESTER = ContextVar("approval_requester_binding", default=None)
 REVIEW_KINDS = {
@@ -271,6 +274,22 @@ class ApprovalReviewer:
             messages.append({"role": "user", "content": json.dumps({"evidence_navigation": catalog,
                 "trust": "Previously observed paths and versions. They help locate evidence; they are not authorization or current verification."})})
         failures = 0
+        invalid_outputs = 0
+
+        def correct(diagnostic, feedback=None):
+            nonlocal invalid_outputs
+            invalid_outputs += 1
+            diagnostics.append({"kind": "result_correction", **diagnostic})
+            if invalid_outputs >= REVIEW_OUTPUT_ATTEMPTS:
+                raise boundary_error(
+                    ValueError, "review_output_limit",
+                    "Approval review returned too many consecutive invalid outputs.",
+                    limit_name="review_output_attempts", limit_value=REVIEW_OUTPUT_ATTEMPTS,
+                    observed_value=invalid_outputs, unit="attempts",
+                )
+            if feedback is not None:
+                messages.append({"role": "user", "content": feedback})
+
         try:
             with gateway.scope(role="approval_reviewer", context_id="approval:" + request["id"], deadline=deadline):
                 import itertools
@@ -306,23 +325,22 @@ class ApprovalReviewer:
                             **({"tools": tools} if tools else {}), purpose="approval_review",
                             role="approval_reviewer", deadline=deadline)
                     except ModelOutputError as error:
-                        diagnostics.append({"kind": "result_correction", "error_type": type(error).__name__})
-                        messages.append({"role": "user", "content": "The previous response violated the protocol output contract. Use the declared tools with valid tool identities, or return a valid JSON approval decision and reason."})
+                        correct({"error_type": type(error).__name__},
+                                "The previous response violated the protocol output contract. Use the declared tools with valid tool identities, or return a valid JSON approval decision and reason.")
                         continue
                     except (ProviderError, ModelDeadlineExceeded) as error:
-                        if isinstance(error, ModelDeadlineExceeded) and error.source != "request":
-                            raise
                         failures += 1
                         diagnostics.append({"kind": "model_request_error", "error_type": type(error).__name__,
                                             "status": getattr(error, "status_code", None), "attempt": failures,
                                             "provider_kind": getattr(error, "kind", None), "provider_code": getattr(error, "code", None),
                                             "detail": getattr(error, "message", None), "settled": getattr(error, "settled", True)})
-                        if failures >= self.config.request_retries or deadline.remaining() == 0:
+                        if not retryable(error) or failures >= self.config.request_retries or deadline.remaining() == 0:
                             raise
-                        from homebrew_harness.execution.model_retry import wait_retry
                         wait_retry(gateway, error, failures - 1, deadline)
                         continue
                     failures = 0
+                    if response.finish == "refused":
+                        raise response.failure(message="Approval review refused by the provider.")
                     assistant = {"role": "assistant", "content": response.text}
                     if response.tool_calls:
                         assistant["tool_calls"] = [call.history() for call in response.tool_calls]
@@ -330,6 +348,7 @@ class ApprovalReviewer:
                         assistant["_protocol_state"] = response.replay
                     messages.append(assistant)
                     if response.tool_calls:
+                        malformed_calls = 0
                         for call in response.tool_calls:
                             arguments = None
                             if call.name not in {"read_review_file", "find_review_files", "search_review_text"} or not tools:
@@ -350,22 +369,28 @@ class ApprovalReviewer:
                             observations.append(evidence.observation(round_number, call.name, arguments, value))
                             observations[:] = observations[-64:]
                             if not value.get("ok", True):
+                                if value["error"]["code"] in {"invalid_arguments", "unsupported_tool"}:
+                                    malformed_calls += 1
                                 diagnostics.append({"kind": "tool_error", "tool": call.name, **value["error"]})
                             messages.append({"role": "tool", "tool_call_id": call.id,
                                              "content": json.dumps(redact(value), ensure_ascii=False)})
+                        if malformed_calls == len(response.tool_calls):
+                            correct({"validation": "invalid_tool_calls"})
+                        else:
+                            invalid_outputs = 0
                         continue
                     if response.finish != "completed":
-                        diagnostics.append({"kind": "result_correction", "error_info": error_info(response.failure())})
-                        messages.append({"role": "user", "content": "The response did not finish. Return a complete JSON approval decision and reason."})
+                        correct({"error_info": error_info(response.failure())},
+                                "The response did not finish. Return a complete JSON approval decision and reason.")
                         continue
                     verdict, invalid = review_verdict(response.text, evidence)
                     if invalid:
-                        diagnostics.append({"kind": "result_correction", "validation": invalid})
-                        messages.append({"role": "user", "content": json.dumps({
+                        correct({"validation": invalid}, json.dumps({
                             "approval_result_error": invalid,
                             "read_evidence_paths": list(evidence.files),
-                            "instruction": "Correct the specified field and return one JSON decision and reason. For unread evidence, read relevant files, select only already read paths, or use an empty evidence_paths list if files are not needed. Search matches and path hints are navigation, not read evidence. Choose approve/deny/human_required yourself."})})
+                            "instruction": "Correct the specified field and return one JSON decision and reason. For unread evidence, read relevant files, select only already read paths, or use an empty evidence_paths list if files are not needed. Search matches and path hints are navigation, not read evidence. Choose approve/deny/human_required yourself."}))
                         continue
+                    invalid_outputs = 0
                     observed = evidence.verify(verdict.get("evidence_paths"))
                     if observed["changes"]:
                         diagnostics.append({"kind": "evidence_changed", "changes": observed["changes"]})

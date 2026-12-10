@@ -6,6 +6,25 @@ from homebrew_harness import ServiceSpec
 
 
 class ReasoningLimits(unittest.TestCase):
+    def test_documented_maintenance_defaults_and_explicit_example(self):
+        import json
+        import re
+        from tests.support.paths import PROJECT_ROOT
+
+        with tempfile.TemporaryDirectory() as directory:
+            options = {"workspace": str(Path(directory).resolve()), "profile": "repository_maintenance"}
+            policy = ServiceSpec(**options).maintenance
+            self.assertIsNone(policy["job_seconds"])
+            self.assertIsNone(policy["job_turns"])
+            self.assertEqual(policy["job_warning_seconds"], 1500)
+            self.assertEqual(policy["job_call_warning"], 40)
+            for name in ("MODELS.md", "MODELS.zh-CN.md"):
+                text = (PROJECT_ROOT / "docs" / name).read_text()
+                example = next(json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", text, re.S)
+                               if '"maintenance"' in block and '"job_turns"' in block)
+                configured = ServiceSpec(**options, **example).maintenance
+                self.assertEqual((configured["job_seconds"], configured["job_turns"]), (1500, 24))
+
     def test_self_maintenance_capacity_and_finite_ceiling(self):
         with tempfile.TemporaryDirectory() as directory:
             workspace = str(Path(directory).resolve())

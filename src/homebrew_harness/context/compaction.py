@@ -307,10 +307,9 @@ class ContextCompactor:
         )
 
     def model_messages(self, messages, tools=None):
-        """Remove only an exact second task copy at model-context pressure."""
+        """Reference the pinned task at its first exact user occurrence in the send view."""
         retained = self.intent.message()
-        if (not retained or retained not in messages
-                or self._input_size(messages, tools) <= self.context_chars):
+        if not retained or retained not in messages:
             return messages
         for index, message in enumerate(messages):
             if (message.get("role") == "user" and not message.get("name")
@@ -435,37 +434,13 @@ class ContextCompactor:
         )
 
     def summary_source(self, messages, active_request):
-        """Retain real saved evidence; remove only duplicated scope text."""
+        """Keep the visible evidence and its archive references in the summary input."""
         retained = self.request_is_retained(active_request)
-        result, restored = [], {}
-        remaining = self.runtime_limits.summary_restore_chars
+        result = []
         for message in messages:
             item = dict(message)
             content = item.get("content")
-            if item.get("role") == "tool" and isinstance(content, str):
-                reference = self._references.get(content)
-                if reference is None:
-                    match = re.match(
-                        r"^\[Tool result saved\]\nFull output: ([^\n]+)\nPreview:\n",
-                        content,
-                    )
-                    if match is None:
-                        match = re.fullmatch(
-                            r"\[Earlier tool result saved at ([^\n]+)\]", content
-                        )
-                    reference = match[1] if match else None
-                if (
-                    reference
-                    and self.store.owns(reference)
-                    and Path(reference).parent.name == "tool-results"
-                ):
-                    if reference not in restored:
-                        restored[reference] = self.store.read_tool_result(
-                            reference, remaining
-                        )
-                        remaining -= len(restored[reference])
-                    item["content"] = restored[reference]
-            elif retained and item.get("role") == "user" and isinstance(content, str):
+            if retained and item.get("role") == "user" and isinstance(content, str):
                 if not item.get("name") and content == active_request:
                     item["content"] = (
                         "[Original task retained verbatim in task_intent and supplied as scope reference.]"
@@ -712,19 +687,35 @@ class ContextCompactor:
 
     def _summary_response(self, messages, recovery, coverage):
         from homebrew_harness.execution.model_protocol import ModelProtocolError
+        from homebrew_harness.execution.model_gateway import ensure_gateway
+        from homebrew_harness.execution.model_retry import request
 
+        gateway = ensure_gateway(self.client)
         output_tokens, truncation_retried = 6000, False
+
+        def before_attempt(_attempt):
+            hard = self.runtime_limits.hard_context_chars
+            if hard is not None:
+                size = gateway.input_size(self.model, messages, [], self.store.workdir, output_tokens)
+                if size > hard:
+                    raise boundary_error(
+                        SummaryCompactionError, "summary_context_hard_limit",
+                        "Summary request exceeds the explicit context capacity; original history was retained.",
+                        limit_name="hard_context_chars", limit_value=hard,
+                        observed_value=size, unit="serialized_characters",
+                    )
+            recovery["attempts"] += 1
+
         try:
             while True:
-                recovery["attempts"] += 1
-                from homebrew_harness.execution.model_retry import request
-
                 response = request(
-                    self.client,
+                    gateway,
+                    on_attempt=before_attempt,
                     purpose="compaction",
                     model=self.model,
                     messages=messages,
                     max_tokens=output_tokens,
+                    protocol_root=self.store.workdir,
                 )
                 if (
                     response.finish == "incomplete"
@@ -1284,6 +1275,8 @@ class ContextCompactor:
             prepared = self._prepare_automatic(retained, active_request, plan, tools)
         except Exception as error:
             from homebrew_harness.execution.model_protocol import ProviderError
+            if getattr(error, "code", None) == "summary_context_hard_limit":
+                raise
             if not isinstance(error, CompactionError) and not (
                 isinstance(error, ProviderError)
                 and (error.transient or error.kind == "context_overflow")

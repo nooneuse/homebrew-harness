@@ -19,6 +19,7 @@ from homebrew_harness.runtime.assembly import _prepare_loop
 from homebrew_harness.runtime.capabilities import Capabilities
 from homebrew_harness.runtime.loop_components import LoopComponents
 from homebrew_harness.runtime.output import output_scope
+from .phase_output import evidence_file, has_pr_snapshot
 from .maintenance_spec import number
 from .job_contracts import JobContract
 from .protocol import fingerprint
@@ -468,7 +469,7 @@ class ServiceAgent:
             )
 
     def read_code(self, path, offset=0, limit=100, expected_version=None, workdir=None):
-        from homebrew_harness.tools.files import run_read
+        from homebrew_harness.tools.files import read_response, run_read
         from homebrew_harness.security.file_visibility import (
             model_parts,
             host_managed_parts,
@@ -479,15 +480,8 @@ class ServiceAgent:
             raise ValueError(
                 "project_context is JSON evidence, not a file. Use service_read(kind='project_context') or a real file path from its documents/subcommands."
             )
-        if path.startswith("@base/"):
-            if (
-                not self.job
-                or self.job["kind"] != "discussion"
-                or not self.job["input"].get("review_id")
-            ):
-                raise ValueError("Base files require a fixed PR snapshot.")
-            root = root.parent / "base"
-            path = path[6:]
+        evidence_path = path
+        root, path = evidence_file(root, path, pr_snapshot=has_pr_snapshot(self.job))
         _, parts = model_parts(root, path)
         if host_managed_parts(parts) or ".worktrees" in parts:
             raise ValueError(
@@ -499,16 +493,21 @@ class ServiceAgent:
             from .project_context import file_version
 
             try:
-                self.code_evidence[path] = file_version(root, path)
+                self.code_evidence[evidence_path] = file_version(root, path)
             except (OSError, ValueError):
-                self.code_evidence[path] = None
-        return run_read(
+                self.code_evidence[evidence_path] = None
+        page = run_read(
             path=path,
             offset=offset,
             limit=limit,
             expected_version=expected_version,
             workdir=root,
         )
+        if evidence_path != path:
+            value = json.loads(page)
+            value["path"] = evidence_path
+            return read_response(value)
+        return page
 
     def propose(self, proposal, workdir=None):
         self.proposal = None
@@ -692,7 +691,7 @@ class ServiceAgent:
             if root is not None
             else None
         )
-        observed = versions(root, basis)
+        observed = versions(root, basis, pr_snapshot=has_pr_snapshot(self.job))
         changed = [
             {"path": path, "previous": value, "current": observed[path]}
             for path, value in basis.items()
@@ -829,12 +828,12 @@ class ServiceAgent:
                         or outputs[phase]["evidence"]
                         != versions(
                             self.code_root() if context is not None else None,
-                            outputs[phase]["evidence"],
+                            outputs[phase]["evidence"], pr_snapshot=has_pr_snapshot(job),
                         )
                     )
                 ]
                 assessment = self.store.job_get(job["id"]).get("discussion_assessment")
-                if assessment and (
+                if assessment and not has_pr_snapshot(job) and (
                     assessment["signature"]["project"] != overview_signature(after)
                     or assessment.get("evidence", {})
                     != versions(root, assessment.get("evidence", {}))
@@ -1021,11 +1020,21 @@ class ServiceAgent:
             and saved_checkpoint.get("signature", {}).get("input")
             == self.phase_signature["input"]
         ):
-            previous = copy.deepcopy(saved_checkpoint.get("messages", []))
+            same_window = saved_checkpoint.get("attempt") == job[
+                "attempts"
+            ] and saved_checkpoint.get("retry_generation", 0) == job.get(
+                "retry_generation", 0
+            )
+            self.phase_counts[self.phase_key] = (
+                saved_checkpoint.get("calls", 0) if same_window else 0
+            )
+            previous = saved_checkpoint.get("messages", [])
+            if saved_checkpoint["signature"].get("evidence_paths") != self.phase_signature.get("evidence_paths"):
+                previous = []  # A legacy PR checkpoint cannot prove which snapshot was read.
             if previous:
                 from homebrew_harness.storage.durable_runtime import repair_history
 
-                messages, _ = repair_history(previous, [])
+                messages, _ = repair_history(copy.deepcopy(previous), [])
                 messages[0] = {"role": "system", "content": instruction}
                 if saved_checkpoint.get("signature") != self.phase_signature:
                     messages.append(
@@ -1041,14 +1050,6 @@ class ServiceAgent:
                             ),
                         }
                     )
-                same_window = saved_checkpoint.get("attempt") == job[
-                    "attempts"
-                ] and saved_checkpoint.get("retry_generation", 0) == job.get(
-                    "retry_generation", 0
-                )
-                self.phase_counts[self.phase_key] = (
-                    saved_checkpoint.get("calls", 0) if same_window else 0
-                )
                 if not same_window:
                     messages.append(
                         {

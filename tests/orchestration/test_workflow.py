@@ -363,6 +363,26 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("tokens", result["task"]["progress"])
         self.assertEqual(peak, 2)
 
+    def test_provider_refusal_fails_step_without_correction(self):
+        client, requests = fake_client([reply(finish_reason='content_filter'), reply('unexpected')])
+        async def script(ctx, args):
+            return await ctx.agent('one', schema=VALUE_SCHEMA)
+
+        runner = ModelWorkflowRunner(model_binding(client, 'test-model'))
+        out = self.runtime(script, runner).run('test-flow', {})
+        self.assertEqual(out['task']['status'], 'failed')
+        self.assertEqual(out['result']['error_info']['code'], 'model_response_refused')
+        self.assertIn('refused', out['result']['error'])
+        self.assertEqual(len(requests), 1)
+
+    def test_default_invalid_output_budget_expires(self):
+        runner = Runner(lambda *args: RunnerOutput({'value': 'invalid'}))
+        async def script(ctx, args):
+            return await ctx.agent('one', schema=VALUE_SCHEMA)
+        out = self.runtime(script, runner).run('test-flow', {})
+        self.assertEqual(out['task']['status'], 'failed')
+        self.assertEqual(len(runner.calls), 3)
+
     def test_two_invalid_outputs_fail_without_unbounded_retry(self):
         runner = Runner(lambda *args: RunnerOutput({"value": "bad"}))
 
