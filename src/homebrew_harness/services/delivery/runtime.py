@@ -10,11 +10,14 @@ from pathlib import Path
 
 from homebrew_harness.execution.source_snapshot import snapshot
 from homebrew_harness.execution.execution_control import control_scope
-from homebrew_harness.execution.model_gateway import Deadline
+from homebrew_harness.execution.model_gateway import Deadline, ModelDeadlineExceeded
 from homebrew_harness.execution.test_runner import load_test_runner
+from homebrew_harness.runtime.runtime_state import RecoveryRequired
 from homebrew_harness.services.protocol import request_key, fingerprint
 from homebrew_harness.services.maintenance_spec import within
-from homebrew_harness.services.work_workspaces import REPAIR_ROOT, workspace_in_use
+from homebrew_harness.services.work_workspaces import (
+    REPAIR_ROOT, PrivateRunUnavailable, run_storage, workspace_in_use,
+)
 from homebrew_harness.security.data_boundary import redact
 from homebrew_harness.security.safe_files import SafeFile
 from .spec import read_values
@@ -93,6 +96,7 @@ class Delivery:
         self.started = False
         self.error = None
         self.preparing = False
+        self._settled_handoffs = set()
         from homebrew_harness.execution.execution_leases import ExecutionLeases
         from homebrew_harness.services.resources import TestResources
 
@@ -224,11 +228,14 @@ class Delivery:
                     return
                 if meta["state"] != "running":
                     continue
-                with control_scope(Deadline.after(self.spec["gate_seconds"])):
-                    self.ensure_handoffs()
-                for row in self.rows("changesets", active=True):
+                # A new ChangeSet appearing during the scan needs its own handoff check.
+                changesets = self.rows("changesets", active=True)
+                deferred = self.ensure_handoffs()
+                for row in changesets:
                     if self.stop.is_set():
                         break
+                    if row["id"] in deferred:
+                        continue
                     try:
                         with control_scope(Deadline.after(self.spec["gate_seconds"])):
                             self.advance(row)
@@ -281,34 +288,90 @@ class Delivery:
             self.finished.set()
 
     def ensure_handoffs(self):
-        from homebrew_harness.services.work_progress import import_run, route, current
-
+        deferred = set()
+        settled = set()
         with self.ms.db.connection() as conn:
             rows = conn.execute(
                 "SELECT value FROM records WHERE section='service_work' AND owner=? AND json_extract(value,'$.state')='review'",
                 ("service:" + self.ms.id,),
             ).fetchall()
         for (raw,) in rows:
+            if self.stop.is_set():
+                break
             work = json.loads(raw)
             if not work.get("run_id"):
                 continue
+            failure = work.get("handoff_failure")
             previous = (
                 self.store.get("changesets", work["changeset_id"])
                 if work.get("changeset_id")
                 else None
             )
             if previous and previous.get("candidate"):
+                if failure:
+                    self.store.record_handoff(work)
                 continue
-            native = self.runtime.child_for(work).run_store.get(work["run_id"])
-            import_run(self.runtime, work, native, completed_only=True)
-            latest = self.runtime.store.work(work["id"], self.ms.id)
-            progress = current(self.runtime, latest)
-            if (
-                progress
-                and progress["complete"]
-                and (not previous or previous.get("handoff_ref") != progress["id"])
-            ):
-                route(self.runtime, latest)
+            if (failure and failure["revision"] == work["revision"]
+                    and failure["next_attempt"] > time.time()):
+                if previous:
+                    deferred.add(previous["id"])
+                continue
+            try:
+                with control_scope(Deadline.after(self.spec["gate_seconds"])):
+                    # Reuse proof only while both revisions remain unchanged.
+                    key = None
+                    if previous and previous["state"] == "failed":
+                        key = (work["id"], work["revision"], previous["id"], previous["revision"])
+                    if key and (key in self._settled_handoffs or self._handoff_complete(work, previous)):
+                        settled.add(key)
+                    else:
+                        self._ensure_handoff(work, previous)
+            except (OSError, ValueError, ModelDeadlineExceeded) as error:
+                if isinstance(error, RecoveryRequired) and not isinstance(error, PrivateRunUnavailable):
+                    raise  # Shared storage may need recovery before any further writes.
+                self.store.record_handoff(work, error)
+                if previous:
+                    deferred.add(previous["id"])
+            else:
+                if failure:
+                    self.store.record_handoff(work)
+        self._settled_handoffs = settled
+        return deferred
+
+    def _handoff_complete(self, work, previous):
+        # A preparation failure (e.g. an empty diff) does not undo a completed
+        # handoff. Only trust persisted proof for this exact Run and revision.
+        if (not work.get("progress_ref")
+                or previous.get("handoff_ref") != work["progress_ref"]
+                or previous["run_id"] != work["run_id"]
+                or previous["requirements_revision"] != work["requirements_revision"]):
+            return False
+
+        def matches(record):
+            return (record is not None and record["service_id"] == self.ms.id
+                    and record["work_id"] == work["id"] and record["run_id"] == work["run_id"]
+                    and record["requirements_revision"] == work["requirements_revision"])
+
+        # Missing proof still needs the normal import path, including after restart.
+        progress = self.ms.db.get("service_work_progress", work["progress_ref"])
+        if (not matches(progress) or not progress["complete"]
+                or progress.get("write_paths") != list(work["run_spec"]["write_paths"])):
+            return False
+        key = "evidence_" + request_key("evidence", self.ms.id, work["run_id"])
+        evidence = self.ms.db.get("service_evidence", key)
+        return (matches(evidence) and bool(evidence.get("finalized_at"))
+                and evidence["state"] in {"completed", "failed", "cancelled"})
+
+    def _ensure_handoff(self, work, previous):
+        from homebrew_harness.services.work_progress import import_run, route
+
+        child = self.runtime.child_for(work)
+        with run_storage(self.runtime, work):
+            native = child.run_store.get(work["run_id"])
+        progress = import_run(self.runtime, work, native, completed_only=True)
+        if (progress and progress["complete"]
+                and (not previous or previous.get("handoff_ref") != progress["id"])):
+            route(self.runtime, self.runtime.store.work(work["id"], self.ms.id))
 
     def included_inputs(self, work):
         from homebrew_harness.services.work_progress import current

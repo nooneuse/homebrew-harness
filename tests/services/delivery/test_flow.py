@@ -236,11 +236,67 @@ class FlowTests(unittest.TestCase):
         self.assertIn("no candidate changes", failed["error_detail"])
         self.assertIsNone(failed.get("candidate"))
         self.assertEqual(service.store.get(service.id)["state"], "running")
+        service.pause("all")
+        with patch.object(delivery, "_ensure_handoff") as check:
+            for _ in range(3):
+                self.assertEqual(delivery.ensure_handoffs(), set())
+            check.assert_not_called()
+        self.assertNotIn("handoff_failure", service.store.work(empty.id))
+        self.assertEqual(delivery.store.get("changesets", failed["id"])["error_detail"],
+                         failed["error_detail"])
+        service.resume()
         self.peer.coding_value = "2\n"
         next_work = service.work.submit("Update the value.")
         eventually(lambda: any(r["work_id"] == next_work.id and r.get("candidate")
                                for r in delivery.rows("changesets")), 45)
         self.assertFalse(delivery.finished.is_set())
+
+    def test_unreadable_handoff_retries_while_an_independent_work_publishes(self):
+        service = self.start(workspace_mode="isolated", merge={"mode": "manual", "poll_seconds": 0.1})
+        service.pause("execution")
+        runtime = service.runtime
+        delivery = runtime.maintenance.delivery
+        child_for = runtime.child_for
+        first = service.work.submit("Recover the first handoff.")
+        failures = []
+
+        def read(work):
+            if work["id"] == first.id and work["state"] == "review":
+                failures.append(work["run_id"])
+                raise OSError("Workspace temporarily unavailable")
+            return child_for(work)
+
+        def published(work):
+            return next((row for row in delivery.rows("changesets")
+                         if row["work_id"] == work.id and row.get("change_request")), None)
+
+        with patch.object(runtime, "child_for", read):
+            service.resume()
+            eventually(lambda: failures, 45)
+            eventually(lambda: delivery.finished.is_set() or
+                       service.store.work(first.id).get("handoff_failure"), 5)
+            self.assertFalse(delivery.finished.is_set())
+            before = service.store.work(first.id)
+            self.assertEqual(delivery.store.get("changesets", before["changeset_id"])["state"], "queued")
+            fault = before["handoff_failure"]
+            self.assertEqual(fault["error"], "OSError")
+            self.assertGreater(fault["next_attempt"], fault["last_seen"])
+            self.assertTrue(any(i["target"] == first.id and i["code"] == "handoff_failed"
+                                for i in service.health()["issues"]))
+            self.peer.coding_value = "2\n"
+            second = service.work.submit("Publish the independent change.")
+            eventually(lambda: published(second), 75)
+            self.assertEqual(service.store.get(service.id)["state"], "running")
+            self.assertEqual(len(self.peer.pulls), 1)
+            self.assertFalse(published(first))
+        recovered = eventually(lambda: published(first), 90)
+        self.assertEqual(recovered["id"], before["changeset_id"])
+        self.assertEqual(recovered["run_id"], before["run_id"])
+        self.assertEqual(recovered["handoff_ref"], before["progress_ref"])
+        self.assertEqual(len([r for r in delivery.rows("changesets") if r["work_id"] == first.id]), 1)
+        self.assertEqual(len(self.peer.pulls), 2)
+        self.assertNotIn("handoff_failure", service.store.work(first.id))
+        self.assertNotIn("handoff_failed", [i["code"] for i in service.health()["issues"]])
 
     def test_fixed_candidate_ci_and_host_target_approval(self):
         service = self.start()

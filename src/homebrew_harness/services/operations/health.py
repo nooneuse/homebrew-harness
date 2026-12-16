@@ -34,6 +34,12 @@ def snapshot(runtime):
                 ("service:" + runtime.id,),
             )
         ]
+        handoff_failures = conn.execute(
+            "SELECT key,json_extract(value,'$.handoff_failure') FROM records "
+            "WHERE section='service_work' AND owner=? AND json_extract(value,'$.state')='review' "
+            "AND json_extract(value,'$.handoff_failure.revision')=json_extract(value,'$.revision')",
+            ("service:" + runtime.id,),
+        ).fetchall()
         delivery_blockers = [json.loads(raw) for raw, in conn.execute(
             "SELECT candidate.value FROM records AS candidate JOIN records AS work "
             "ON work.section='service_work' AND work.owner=candidate.owner "
@@ -58,6 +64,11 @@ def snapshot(runtime):
                          for r in native)
     issues = [{"code": "native_requests_unavailable", "target": identity}
               for identity in unavailable[:10]]
+    for identity, raw in handoff_failures:
+        failure = json.loads(raw)
+        issues.append({"code": "handoff_failed", "target": identity,
+                       "message": failure["error_detail"], "next_attempt": failure["next_attempt"],
+                       "occurrences": failure["occurrences"]})
     for row in delivery_blockers:
         denial = None
         if row.get("denied_request_id") and row.get("error") == "delivery_action_denied":

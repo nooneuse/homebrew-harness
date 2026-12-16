@@ -2,18 +2,39 @@
 
 import os
 import shutil
+import sqlite3
 import stat
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from homebrew_harness.execution.source_snapshot import snapshot
+from homebrew_harness.runtime.errors import boundary_error
 from homebrew_harness.runtime.limits import current_limits
+from homebrew_harness.runtime.runtime_state import RecoveryRequired
 from homebrew_harness.security.file_visibility import host_managed_parts, reserved_alias
 from homebrew_harness.security.safe_files import SafeFile, canonical_root
 from .spec import WORK_ID
 
 ISOLATED_ROOT = Path(".harness/workspaces")
 REPAIR_ROOT = Path(".harness/delivery/repairs")
+
+
+class PrivateRunUnavailable(RecoveryRequired):
+    """Recovery is confined to one Work's private Run storage."""
+
+
+@contextmanager
+def run_storage(runtime, work):
+    """Scope only child DB operations, keeping service reads and writes outside."""
+    try:
+        yield
+    except (RecoveryRequired, sqlite3.DatabaseError) as error:
+        # child_for validates private paths, including repairs in shared mode.
+        workspace = work.get("run_workspace")
+        if not workspace or Path(workspace) == Path(runtime.spec.workspace):
+            raise
+        raise boundary_error(PrivateRunUnavailable, "isolated_run_unavailable",
+                             "Isolated Run storage is unavailable.") from error
 
 
 def _is_owned(store_root, path, prefixes):

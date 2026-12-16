@@ -6,6 +6,14 @@ Current budget defaults and migration: [Runtime budgets](LIMITS.md).
 
 Optional Service delivery turns completed development into a fixed Git candidate, local quality checks, a review branch and a PR. The default waits for a project maintainer to merge through the platform. An optional mode lets the service perform a native merge after an operator approves that exact plan. The runtime then verifies the actual merged contents before completing the Work.
 
+## Handoff retries
+
+If delivery cannot open a private Run workspace or access its progress, snapshot or execution evidence during handoff, it backs off and retries that Work while other candidates continue. This includes private repair workspaces in shared mode. `service.health()["issues"]` reports `handoff_failed` with the Work ID in `target`, the error, the number of occurrences and the next retry time. The service can be running with `ready=false` while this issue is active. The Work list shows `handoff_failure` only for the current revision in `review`.
+
+After access returns, delivery checks the existing Run, handoff and ChangeSet before preparing a candidate. A new Work revision can proceed without waiting for the previous revision's retry. Shared storage recovery and loss of service ownership still require service-level handling.
+
+If preparation fails before producing a candidate (for example, an empty diff), the ChangeSet retains that failure. Once saved progress and execution evidence confirm a completed handoff for the same Run and requirements, delivery stops reopening the workspace on every scan. A Work or ChangeSet revision change or a service restart triggers a fresh check.
+
 ## Configuration
 
 Add `delivery` to an external `repository_maintenance` ServiceSpec. Keep connection values, publishing credentials and commit identity outside the project and control directories, in an owner-only credentials file. Declarations contain environment-variable names.
