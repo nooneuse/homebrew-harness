@@ -579,7 +579,6 @@ class CommunicationStore:
                 "observed_pr": copy.deepcopy(row.get("observed_basis")),
                 "work_id": row["work_id"],
                 "operator_note": row.get("operator_note"),
-                "assessment_job_id": row.get("assessment_job_id"),
                 "no_progress": row["no_progress"],
             }
             if row["subject"]["kind"] == "change_request" and not row["review_id"]:
@@ -728,9 +727,6 @@ class CommunicationStore:
             self.requirements_request(conn, row, result)
         elif row["state"] == "waiting_operator" or open_questions(result, "maintainer"):
             self.information_request(conn, row)
-        if job.get("discussion_assessment") and fresh:
-            row["assessment_job_id"] = job["id"]
-            self.put(conn, "discussions", row)
         if result.get("communication"):
             action = self.plan(conn, row, result["communication"])
             row["state"] = "awaiting_publication"

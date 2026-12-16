@@ -90,7 +90,7 @@ homebrew-harness service communication SERVICE_ID inspect ACTION_ID --conclusion
 
 assessment_model 默认选择维护 Lead；与 model_profile 的绑定不同时，Lead 先确定事实、问题归属、范围和下一步，讨论模型只起草正文，不改变研判。相同绑定合并处理；外部 PR 仍使用 review_model。questions 的 recipient 为 requester/maintainer，缺省 requester。需求行为、环境、优先级向提出者澄清；架构、文档位置、实现归属和 CI 资源交维护者决定。公开 communication.question_ids 只能引用当前开放的 requester 问题。只剩内部问题时使用 operator，信息充分可以零提问。字段校验不能代替对自由正文的语义判断。
 
-完成的研判先保存在当前 job。重试在输入、源码证据、政策、模板和模型版本有效时复用；纯确认评论可直接消费事件，不重复提问或模型调用，实质变更重新研判。缓存历史缺失会重新研判。阶段共享原 job 时间边界，保留每阶段轮次上限。研判不授予开发或发布权限，审批仍独立执行。
+模型结合上下文理解新评论，包括「OK」这样的简短答复。模型可以判断问题已解决、仍需补充信息，或无需公开回复。同一任务重试时，如果输入、源码证据、政策、提示词和模型版本仍然匹配，可以复用已保存的研判。各阶段共享任务时限，保留每阶段轮次上限。开发和发布仍需各自的授权。
 
 内置 guidance 位于 services/prompts/discussion-assessment.md 和 discussion-draft.md。communication.prompt_files 可以通过 assessment/draft 两个键选择仓库与控制目录外的绝对 UTF-8 文件路径，无需修改 Python。文件不能是 symlink，每个文件最多 16 KiB、8,000 字符。新 job 读取新快照；已有 job 及其重试始终使用原快照。对当前议题应用新文字，使用现有 discussion assess 控制产生新的研判；更换文件路径仍走配置替换流程。模板不能改变工具、结果校验或权限边界。
 

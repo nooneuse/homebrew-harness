@@ -23,6 +23,7 @@ from .phase_output import evidence_file, has_pr_snapshot
 from .maintenance_spec import number
 from .job_contracts import JobContract
 from .protocol import fingerprint
+from .record_pages import RecordPages
 
 from .model_work_tools import NAMES as WORK_TOOLS
 
@@ -65,6 +66,7 @@ class ServiceAgent:
         self.base_binding = self.binding
         self.skills = SkillLoader(Path(__file__).parent / "skills")
         self.job = None
+        self.record_pages = RecordPages()
         self.proposal = None
         self.stage = None
         self.assessment_plan = None
@@ -274,6 +276,14 @@ class ServiceAgent:
         contract.authorize(kind, identity)
         number(offset, "offset", 0, 2**63 - 1, integer=True)
         number(limit, "limit", 1, 16000, integer=True)
+
+        def page(raw, **metadata):
+            record = (self.job["id"], kind, identity)
+            data = self.record_pages.page(record, raw, offset, limit, expected_version)
+            return json.dumps({**metadata, **data}, ensure_ascii=False)
+
+        if expected_version is not None and kind in {"work_list", "history", "discussion_events"}:
+            raise ValueError("Directory pages use a cursor. Omit expected_version.")
         if kind == "quality_output":
             from .delivery.quality import read_output
 
@@ -283,47 +293,17 @@ class ServiceAgent:
             elif contract.kind == "discussion":
                 primary = self.store.get("changesets", self.job["input"]["own_pr"]["changeset_id"])
             return json.dumps(
-                read_output(primary, identity, offset, limit), ensure_ascii=False
+                read_output(primary, identity, offset, limit, expected_version), ensure_ascii=False
             )
         if kind == "evidence":
             record = self.store.get(kind, identity)
             if record.get("kind") == "published_source_reference":
-                text = record["text"]
-                return json.dumps(
-                    {
-                        "id": identity,
-                        "source_commit": record.get("source_commit"),
-                        "offset": offset,
-                        "length": len(text),
-                        "text": text[offset : offset + limit],
-                        "next_offset": (
-                            offset + limit if offset + limit < len(text) else None
-                        ),
-                    },
-                    ensure_ascii=False,
-                )
+                return page(record["text"], id=identity, source_commit=record.get("source_commit"))
         if kind == "project_context":
-            raw = json.dumps(self.project_context, ensure_ascii=False)
-            return json.dumps(
-                {
-                    "text": raw[offset : offset + limit],
-                    "length": len(raw),
-                    "next_offset": (
-                        offset + limit if offset + limit < len(raw) else None
-                    ),
-                }
-            )
+            return page(json.dumps(self.project_context, ensure_ascii=False))
         override = contract.override(kind, identity)
         if override is not None:
-            raw = json.dumps(override, ensure_ascii=False)
-            from .record_pages import RecordPages
-
-            if not hasattr(self, "record_pages"):
-                self.record_pages = RecordPages()
-            return json.dumps(
-                self.record_pages.page(raw, offset, limit, expected_version),
-                ensure_ascii=False,
-            )
+            return page(json.dumps(override, ensure_ascii=False))
         if (
             getattr(self.runtime, "maintenance", None)
             and self.runtime.maintenance.communication
@@ -332,17 +312,12 @@ class ServiceAgent:
             from .communication.store import SECTIONS
 
             if kind in SECTIONS:
-                return json.dumps(
-                    communication.read(kind, identity, offset, limit),
-                    ensure_ascii=False,
-                )
+                return page(json.dumps(communication.get(kind, identity), ensure_ascii=False), id=identity)
             if kind == "discussion_events":
                 return json.dumps(
                     contract.events(offset, limit),
                     ensure_ascii=False,
                 )
-        number(offset, "offset", 0, 2**63 - 1, integer=True)
-        number(limit, "limit", 1, 16000, integer=True)
         if kind == "health":
             value = self.runtime.operations.health_snapshot()
         elif kind == "policy":
@@ -390,15 +365,7 @@ class ServiceAgent:
             return json.dumps(contract.history(offset), ensure_ascii=False)
         else:
             raise ValueError("Unsupported service read kind.")
-        raw = json.dumps(value, ensure_ascii=False)
-        from .record_pages import RecordPages
-
-        if not hasattr(self, "record_pages"):
-            self.record_pages = RecordPages()
-        return json.dumps(
-            self.record_pages.page(raw, offset, limit, expected_version),
-            ensure_ascii=False,
-        )
+        return page(json.dumps(value, ensure_ascii=False))
 
     def code_root(self):
         if self.job and not JobContract(self.store, self.job).handler.code:
@@ -960,6 +927,17 @@ class ServiceAgent:
                 )
                 budget -= len(text)
             preview["source_previews"] = list(reversed(sources))
+            if stage != "reply":
+                from .communication.spec import open_questions
+
+                # Keep short replies alongside the questions they may answer.
+                questions = open_questions(job["input"]["projection"], "requester")
+                if questions:
+                    pending = [{"id": q["id"], "text": q["text"]} for q in questions]
+                    if len(json.dumps(pending, ensure_ascii=False)) <= budget:
+                        preview["open_requester_questions"] = pending
+                    else:
+                        preview["open_requester_question_count"] = len(questions)
         if project and kind not in {
             "review",
             "ci_triage",

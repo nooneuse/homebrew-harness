@@ -53,14 +53,16 @@ def output_reference(row, identity):
     raise ValueError("Test output is outside this candidate's recorded evidence.")
 
 
-def read_output(row, identity, offset, limit):
+def read_output(row, identity, offset, limit, expected_version=None):
     output = output_reference(row, identity)
+    if expected_version is not None and expected_version != output["sha256"]:
+        raise ValueError("Test output version changed. Read the current output from the start.")
     with SafeFile(Path(output.get("_workspace", row["candidate"]["workspace"])), output["path"]) as target:
         raw = target.snapshot(max_bytes=output["bytes"])[0]
     if raw is None or hashlib.sha256(raw).hexdigest() != output["sha256"]:
         raise ValueError("Recorded test output changed or is unavailable.")
     text = redact(raw.decode("utf-8", errors="replace"))
-    return {"id": identity, "offset": offset, "length": len(text),
+    return {"id": identity, "version": output["sha256"], "offset": offset, "length": len(text),
             "text": text[offset:offset + limit],
             "next_offset": offset + limit if offset + limit < len(text) else None}
 

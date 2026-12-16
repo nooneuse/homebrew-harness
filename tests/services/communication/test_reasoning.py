@@ -236,23 +236,76 @@ class DiscussionReasoning(unittest.TestCase):
         self.assertEqual(sum(r['model'] == 'planner' for r in self.peer.models), 1)
         self.assertEqual(self.peer.writes, [])
 
-    def test_acknowledgement_reuses_plan_but_code_change_invalidates_it(self):
+    def test_short_answer_reaches_the_model_with_the_open_question(self):
         self.models()
-        self.peer.proposals = [self.plan(reply=False)]
+        question = {'id': 'encoding', 'text': 'Is UTF-8 alone acceptable?',
+                    'recipient': 'requester', 'status': 'open'}
+        self.peer.proposals = [
+            {**self.plan(reply=False), 'questions': [question]},
+            {**self.plan(reply=False), 'next_step': 'settle',
+             'questions': [{**question, 'status': 'resolved'}]},
+        ]
         service = self.start(model_profile='reply')
         service.pause('all')
         store, job = self.active(service)
         agent = service.runtime.maintenance.agent
         store.ms.finish(job, agent.run(job))
-        before = len(self.peer.models)
-        store, ack = self.active(service, 'Thanks!', identity=2, kind='comment')
-        store.ms.finish(ack, agent.run(ack))
-        self.assertEqual(len(self.peer.models), before)
-        (self.project / 'README.md').write_text('Changed project behavior.')
-        self.peer.proposals = [self.plan(reply=False)]
-        store, later = self.active(service, 'Thanks!', identity=3, kind='comment')
-        store.ms.finish(later, agent.run(later))
-        self.assertEqual(len(self.peer.models), before + 1)
+        store, answer = self.active(service, 'OK', identity=2, kind='comment')
+        result = agent.run(answer)
+        self.assertEqual(agent.run(answer), result)
+        store.ms.finish(answer, result)
+        self.assertEqual([r['model'] for r in self.peer.models], ['planner', 'planner'])
+        payload = next(json.loads(m['content'])['input'] for m in self.peer.models[-1]['messages']
+                       if m['role'] == 'user' and m['content'].startswith('{"job":'))
+        self.assertEqual(payload['open_requester_questions'],
+                         [{'id': question['id'], 'text': question['text']}])
+        self.assertEqual(payload['source_previews'][-1]['text'], 'OK')
+        row = store.get('discussions', answer['target'])
+        self.assertEqual(row['projection']['questions'][0]['status'], 'resolved')
+        self.assertEqual(row['state'], 'settled')
+        self.assertEqual(self.peer.writes, [])
+        self.assertFalse(service.work.list()['items'])
+
+    def test_combined_model_can_leave_a_question_open_after_thanks(self):
+        question = {'id': 'os', 'text': 'Which OS?', 'recipient': 'requester', 'status': 'open'}
+        plan = {'next_step': 'wait', 'reason': 'Missing OS.', 'alignment': 'Fits.',
+                'questions': [question], 'facts': [], 'findings': [], 'draft': None}
+        self.peer.proposals = [plan, {**plan, 'reason': 'Thanks did not specify an OS.'}]
+        service = self.start()
+        service.pause('all')
+        store, job = self.active(service)
+        agent = service.runtime.maintenance.agent
+        store.ms.finish(job, agent.run(job))
+        store, reply = self.active(service, '谢谢！', identity=2, kind='comment')
+        store.ms.finish(reply, agent.run(reply))
+        self.assertEqual(len(self.peer.models), 2)
+        row = store.get('discussions', reply['target'])
+        self.assertEqual(row['reason'], 'Thanks did not specify an OS.')
+        self.assertEqual(row['projection']['questions'], [question])
+        self.assertEqual(self.peer.writes, [])
+
+    def test_large_open_question_stays_readable_outside_preview(self):
+        question = {'id': 'example', 'text': '示例' * 3100, 'recipient': 'requester', 'status': 'open'}
+        self.models()
+        self.peer.proposals = [{**self.plan(reply=False), 'questions': [question]},
+                               self.plan(reply=False)]
+        service = self.start(model_profile='reply')
+        service.pause('all')
+        store, job = self.active(service)
+        agent = service.runtime.maintenance.agent
+        store.ms.finish(job, agent.run(job))
+        store, answer = self.active(service, 'OK', identity=2, kind='comment')
+        agent.run(answer)
+        payload = next(json.loads(m['content'])['input'] for m in self.peer.models[-1]['messages']
+                       if m['role'] == 'user' and m['content'].startswith('{"job":'))
+        self.assertEqual(payload['open_requester_question_count'], 1)
+        self.assertNotIn('open_requester_questions', payload)
+        self.assertEqual(payload['source_previews'][-1]['text'], 'OK')
+        first = json.loads(agent.read('discussions', answer['target']))
+        second = json.loads(agent.read('discussions', answer['target'], offset=first['next_offset'],
+                                       expected_version=first['version'], limit=16000))
+        topic = json.loads(first['text'] + second['text'])
+        self.assertEqual(topic['projection']['questions'], [question])
 
     def test_prompt_edits_are_frozen_within_job_and_adopted_by_new_jobs(self):
         self.models()
