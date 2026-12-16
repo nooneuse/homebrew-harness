@@ -40,7 +40,7 @@ def triage(store, job, raw, conn=None):
 def discussion(store, job, raw, conn=None):
     from .communication.spec import validate_proposal
 
-    result = validate_proposal(raw, store.policy)
+    result = validate_proposal(raw, store.policy, projection=job["input"].get("projection"))
     if store.communication is not None:
         store.communication.validate_evidence(job, result, conn)
     return result

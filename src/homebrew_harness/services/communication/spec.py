@@ -2,6 +2,7 @@ from homebrew_harness.runtime.limits import current_limits
 """Host declarations; transport values and write credentials remain external."""
 
 from homebrew_harness.runtime.errors import boundary_error
+import copy
 import ipaddress
 import json
 import re
@@ -223,7 +224,7 @@ def open_projects(spec, environment, roots):
     return result
 
 
-def validate_proposal(raw, policy):
+def validate_proposal(raw, policy, *, projection=None):
     allowed = {
         "next_step",
         "reason",
@@ -241,6 +242,10 @@ def validate_proposal(raw, policy):
     }
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise boundary_error(ValueError, "communication_contract", "Invalid discussion proposal fields.")
+    # Routing and public references must see the same questions that will be saved.
+    # An explicit list (including []) replaces the frozen list.
+    if "questions" not in raw and projection and projection.get("questions"):
+        raw = {**raw, "questions": copy.deepcopy(projection["questions"])}
     if raw.get("category", "feature") not in {
         "bug",
         "feature",

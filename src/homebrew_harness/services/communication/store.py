@@ -628,7 +628,7 @@ class CommunicationStore:
         validate_repair(self, job, result, conn)
 
     def finish(self, conn, job, result):
-        result = validate_proposal(result, self.ms.policy)
+        result = validate_proposal(result, self.ms.policy, projection=job["input"].get("projection"))
         row = self.get("discussions", job["target"], conn)
         rid = "round_" + request_key("round", self.id, job["id"])
         compatible = (

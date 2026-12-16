@@ -659,7 +659,10 @@ class ServiceAgent:
             else None
         )
         observed = versions(root, basis, pr_snapshot=has_pr_snapshot(self.job))
-        update = evidence_update(overview_signature(self.project_context), basis, current, observed)
+        update = evidence_update(
+            overview_signature(self.project_context), basis, current, observed,
+            drafting=self.stage == "reply",
+        )
         if update:
             self.project_context = current
             self.code_evidence.update(observed)
@@ -1016,7 +1019,8 @@ class ServiceAgent:
                 evidence = saved_checkpoint.get("evidence", {})
                 self.code_evidence = versions(root, evidence, pr_snapshot=has_pr_snapshot(job))
                 update = evidence_update(
-                    saved_checkpoint.get("overview"), evidence, project, self.code_evidence
+                    saved_checkpoint.get("overview"), evidence, project, self.code_evidence,
+                    drafting=stage == "reply",
                 )
                 if saved_checkpoint.get("signature") != self.phase_signature:
                     if update and "project_evidence_update" in update:

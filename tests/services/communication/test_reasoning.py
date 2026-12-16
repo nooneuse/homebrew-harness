@@ -333,19 +333,24 @@ class DiscussionReasoning(unittest.TestCase):
         self.assertNotIn('question_context', str(writer['messages']))
         self.assertNotIn(original[0]['text'], str(writer['messages']))
 
-    def test_combined_model_can_leave_a_question_open_after_thanks(self):
-        question = {'id': 'os', 'text': 'Which OS?', 'recipient': 'requester', 'status': 'open'}
-        plan = {'next_step': 'wait', 'reason': 'Missing OS.', 'alignment': 'Fits.',
-                'questions': [question], 'facts': [], 'findings': [], 'draft': None}
-        unchanged = {**plan, 'reason': 'Thanks did not specify an OS.'}
-        del unchanged['questions']
-        self.peer.proposals = [plan, unchanged]
+    def combined_followup(self, recipient):
         service = self.start()
         service.pause('all')
         store, job = self.active(service)
         agent = service.runtime.maintenance.agent
+        internal = recipient == 'maintainer'
+        question = {'id': 'os', 'text': 'Which OS?', 'recipient': recipient,
+                    'status': 'open', 'sources': job['input']['events']}
+        self.peer.proposals = [{'next_step': 'operator' if internal else 'wait',
+                                'reason': 'Missing OS.', 'alignment': 'Fits.', 'questions': [question]}]
         store.ms.finish(job, agent.run(job))
         store, reply = self.active(service, '谢谢！', identity=2, kind='comment')
+        return store, agent, reply, question
+
+    def test_combined_model_can_leave_a_question_open_after_thanks(self):
+        store, agent, reply, question = self.combined_followup('requester')
+        self.peer.proposals = [{'next_step': 'wait', 'reason': 'Thanks did not specify an OS.',
+                                'alignment': 'Fits.'}]
         store.ms.finish(reply, agent.run(reply))
         self.assertEqual(len(self.peer.models), 2)
         self.assertIn('question_context', str(self.peer.models[-1]['messages']))
@@ -353,6 +358,68 @@ class DiscussionReasoning(unittest.TestCase):
         self.assertEqual(row['reason'], 'Thanks did not specify an OS.')
         self.assertEqual(row['projection']['questions'], [question])
         self.assertEqual(self.peer.writes, [])
+
+    def test_combined_can_reference_an_unchanged_requester_question(self):
+        store, agent, job, question = self.combined_followup('requester')
+        plan = {'next_step': 'clarify', 'reason': 'Still missing OS.', 'alignment': 'Fits.',
+                'communication': {'kind': 'post_comment', 'intent': 'clarify',
+                                  'body': 'Which OS?', 'question_ids': ['os']}}
+        self.peer.proposals = [plan]
+        result = agent.run(job)
+        self.assertEqual(len(self.peer.models), 2)
+        self.assertEqual(result['communication'], plan['communication'])
+        self.assertEqual(store.ms.finish(job, result)['state'], 'completed')
+        self.assertEqual(store.get('discussions', job['target'])['projection']['questions'], [question])
+        self.assertEqual(self.peer.writes, [])
+
+    def test_combined_corrects_both_maintainer_errors_before_caching(self):
+        store, agent, job, question = self.combined_followup('maintainer')
+        valid = {'next_step': 'operator', 'reason': 'Needs a decision.', 'alignment': 'Fits.'}
+        self.peer.proposals = [
+            {**valid, 'next_step': 'wait'},
+            {**valid, 'communication': {'kind': 'post_comment', 'intent': 'clarify',
+                                        'body': 'Which OS?', 'question_ids': []}},
+            valid,
+        ]
+        result = agent.run(job)
+        errors = [json.loads(m['content'])['error'] for m in self.peer.models[-1]['messages']
+                  if m['role'] == 'tool']
+        self.assertEqual(len(errors), 2)
+        self.assertIn('Only maintainer questions', errors[0])
+        self.assertIn('Maintainer decisions cannot be requested', errors[1])
+        cached = store.ms.job_get(job['id'])['phase_outputs']['combined']
+        self.assertEqual(cached['candidate'], {**valid, 'questions': [question]})
+        self.assertEqual(store.ms.finish(job, result)['state'], 'completed')
+        self.assertEqual(self.peer.writes, [])
+
+    def test_combined_explicit_empty_questions_clears_the_list(self):
+        store, agent, job, question = self.combined_followup('maintainer')
+        self.peer.proposals = [{'next_step': 'settle', 'reason': 'No longer applicable.',
+                                'alignment': 'Fits.', 'questions': []}]
+        store.ms.finish(job, agent.run(job))
+        self.assertEqual(store.get('discussions', job['target'])['projection']['questions'], [])
+        self.assertEqual(job['input']['projection']['questions'], [question])
+
+    def test_combined_retry_recovers_from_legacy_invalid_candidate(self):
+        from unittest.mock import patch
+
+        store, agent, job, question = self.combined_followup('maintainer')
+        valid = {'next_step': 'operator', 'reason': 'Needs a decision.', 'alignment': 'Fits.'}
+        self.peer.proposals = [valid, valid]
+        agent.run(job)
+        # Recreate an older cache entry that passed before questions were inherited.
+        outputs = store.ms.job_get(job['id'])['phase_outputs']
+        outputs['combined']['candidate'] = {**valid, 'next_step': 'wait'}
+        store.ms.prepare_job(job, phase_outputs=outputs, discussion_assessment=None)
+        with patch('homebrew_harness.services.maintenance_store.backoff', return_value=0):
+            store.ms.finish(job, error=ValueError('Only maintainer questions remain.'))
+        retry = store.ms.claim_job()
+        self.assertEqual(retry['id'], job['id'])
+        result = agent.run(retry)
+        self.assertEqual(result, {**valid, 'questions': [question]})
+        self.assertEqual(agent.run(retry), result)
+        self.assertEqual(len(self.peer.models), 3)
+        self.assertEqual(store.ms.finish(retry, result)['state'], 'completed')
 
     def test_large_open_question_stays_readable_outside_preview(self):
         question = {'id': 'example', 'text': '示例' * 3100, 'recipient': 'requester', 'status': 'open'}
