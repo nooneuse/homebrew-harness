@@ -4,14 +4,17 @@ from homebrew_harness.runtime.limits import expired, minimum, remaining
 
 import json
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
 
 from homebrew_harness.execution.source_snapshot import snapshot
 from homebrew_harness.execution.execution_control import control_scope
-from homebrew_harness.execution.model_gateway import Deadline
+from homebrew_harness.execution.model_gateway import Deadline, ModelDeadlineExceeded
 from homebrew_harness.execution.test_runner import load_test_runner
+from homebrew_harness.runtime.errors import boundary_error
+from homebrew_harness.runtime.runtime_state import RecoveryRequired
 from homebrew_harness.services.protocol import request_key, fingerprint
 from homebrew_harness.services.maintenance_spec import within
 from homebrew_harness.services.work_workspaces import REPAIR_ROOT, workspace_in_use
@@ -224,11 +227,14 @@ class Delivery:
                     return
                 if meta["state"] != "running":
                     continue
-                with control_scope(Deadline.after(self.spec["gate_seconds"])):
-                    self.ensure_handoffs()
-                for row in self.rows("changesets", active=True):
+                # A new ChangeSet appearing during the scan needs its own handoff check.
+                changesets = self.rows("changesets", active=True)
+                deferred = self.ensure_handoffs()
+                for row in changesets:
                     if self.stop.is_set():
                         break
+                    if row["id"] in deferred:
+                        continue
                     try:
                         with control_scope(Deadline.after(self.spec["gate_seconds"])):
                             self.advance(row)
@@ -281,14 +287,15 @@ class Delivery:
             self.finished.set()
 
     def ensure_handoffs(self):
-        from homebrew_harness.services.work_progress import import_run, route, current
-
+        deferred = set()
         with self.ms.db.connection() as conn:
             rows = conn.execute(
                 "SELECT value FROM records WHERE section='service_work' AND owner=? AND json_extract(value,'$.state')='review'",
                 ("service:" + self.ms.id,),
             ).fetchall()
         for (raw,) in rows:
+            if self.stop.is_set():
+                break
             work = json.loads(raw)
             if not work.get("run_id"):
                 continue
@@ -297,18 +304,45 @@ class Delivery:
                 if work.get("changeset_id")
                 else None
             )
+            failure = work.get("handoff_failure")
             if previous and previous.get("candidate"):
+                if failure:
+                    self.store.record_handoff(work)
                 continue
-            native = self.runtime.child_for(work).run_store.get(work["run_id"])
-            import_run(self.runtime, work, native, completed_only=True)
-            latest = self.runtime.store.work(work["id"], self.ms.id)
-            progress = current(self.runtime, latest)
-            if (
-                progress
-                and progress["complete"]
-                and (not previous or previous.get("handoff_ref") != progress["id"])
-            ):
-                route(self.runtime, latest)
+            if (failure and failure["revision"] == work["revision"]
+                    and failure["next_attempt"] > time.time()):
+                if previous:
+                    deferred.add(previous["id"])
+                continue
+            try:
+                with control_scope(Deadline.after(self.spec["gate_seconds"])):
+                    self._ensure_handoff(work, previous)
+            except RecoveryRequired:
+                raise  # Shared storage may need recovery before any further writes.
+            except (OSError, ValueError, ModelDeadlineExceeded) as error:
+                self.store.record_handoff(work, error)
+                if previous:
+                    deferred.add(previous["id"])
+            else:
+                if failure:
+                    self.store.record_handoff(work)
+        return deferred
+
+    def _ensure_handoff(self, work, previous):
+        from homebrew_harness.services.work_progress import import_run, route
+
+        child = self.runtime.child_for(work)
+        try:
+            native = child.run_store.get(work["run_id"])
+        except (RecoveryRequired, sqlite3.DatabaseError) as error:
+            if not work.get("isolated_workspace"):
+                raise
+            raise boundary_error(ValueError, "isolated_run_unavailable",
+                                 "Isolated Run storage is unavailable.") from error
+        progress = import_run(self.runtime, work, native, completed_only=True)
+        if (progress and progress["complete"]
+                and (not previous or previous.get("handoff_ref") != progress["id"])):
+            route(self.runtime, self.runtime.store.work(work["id"], self.ms.id))
 
     def included_inputs(self, work):
         from homebrew_harness.services.work_progress import current

@@ -181,6 +181,32 @@ class DeliveryStore:
                 raise ValueError("The repair decision is already settled.")
             return current
 
+    def record_handoff(self, work, error=None):
+        """Keep retry diagnostics separate from Work decisions and their revisions."""
+        from homebrew_harness.runtime.errors import failure_record
+        from homebrew_harness.runtime.limits import backoff
+
+        with self.db.write() as conn:
+            self.runtime.store.guard(conn, self.runtime.header)
+            current = self.db._get(conn, "service_work", work["id"])
+            if not current or current["service_id"] != self.id:
+                return
+            previous = current.get("handoff_failure")
+            if error is None:
+                if not previous or previous != work.get("handoff_failure"):
+                    return
+                del current["handoff_failure"]
+            else:
+                if current["state"] != "review" or current["revision"] != work["revision"]:
+                    return
+                if previous and previous["revision"] != current["revision"]:
+                    previous = None
+                failure = failure_record(error, previous, component="delivery", phase="handoff")
+                failure.update(revision=current["revision"],
+                               next_attempt=failure["last_seen"] + backoff(failure["occurrences"]))
+                current["handoff_failure"] = failure
+            self.db._put(conn, "service_work", work["id"], current)
+
     def create(self, conn, work):
         identity = "changeset_" + request_key(
             "changeset",

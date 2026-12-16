@@ -6,6 +6,12 @@
 
 Service 的可选交付功能把已完成开发的工作组织为固定 Git 候选、本地质量检查、审查分支和 PR。默认等待项目维护者通过平台合并；可选模式允许服务在部署者批准具体计划后调用平台原生合并。运行时核对实际合并内容，再完成对应版本的 Work。
 
+## 交接重试
+
+交付线程在交接时读不到某个 Work 的 Run，会逐步延长该 Work 的重试间隔，其他候选可以继续推进。`service.health()["issues"]` 中的 `handoff_failed` 会在 `target` 标明 Work ID，并给出错误、发生次数和下次重试时间。故障期间服务可以保持运行，健康视图会显示 `ready=false`。Work 列表中也可查看 `handoff_failure`。
+
+恢复访问后，交付线程会先核对原有的 Run、交接记录和 ChangeSet，再准备候选。Work 更新到新版本后，无需等待旧版本的重试时间。共享存储需要恢复或服务失去执行所有权时，仍按服务级故障处理。
+
 ## 配置与合并责任
 
 在仓库外的 repository_maintenance ServiceSpec 中增加 delivery，完整示例见[英文文档](DELIVERY.md#configuration)。连接值、发布凭据和提交身份保存在项目与控制目录之外的属主专用文件中，配置只保存环境变量名。
