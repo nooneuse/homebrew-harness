@@ -17,6 +17,9 @@ def assessment(store, job, raw, *, require_recipient=True):
         raise ValueError("Lead assessment cannot propose publication; reply_required must be Boolean.")
     value.pop("communication", None)
     for field in ("facts", "questions", "findings"):
+        if field == "findings" and field not in job["input"]["projection"]:
+            # Only an explicit assessment can fill in missing legacy findings.
+            continue
         historical_only = (field == "findings" and not job["input"].get("review_id")
                            and job["input"].get("subject", {}).get("kind") == "change_request")
         value.setdefault(field, [] if historical_only else copy.deepcopy(job["input"]["projection"].get(field, [])))
@@ -110,6 +113,7 @@ def run(agent, job, project, deadline):
     saved = current.get("discussion_assessment")
     root = agent.code_root() if project is not None else None
     plan = None
+    cache_feedback = None
     if saved and saved["signature"] == sig and valid(
         saved, project, lead[0], root, pr_snapshot=has_pr_snapshot(job)
     ):
@@ -118,10 +122,10 @@ def run(agent, job, project, deadline):
         except RecoveryRequired:
             raise
         except (ValueError, KeyError, TypeError) as error:
-            agent.invalid_saved_output(error)
+            cache_feedback = agent.invalid_saved_output(error)
     if plan is None:
         if lead[0].identity() == agent.binding.identity():
-            result = agent._execute(job, project=project, deadline=deadline)
+            result = agent._execute(job, project=project, deadline=deadline, cache_feedback=cache_feedback)
             project = agent.project_context
             sig = signature(job, project, lead[0])
             raw = copy.deepcopy({k: v for k, v in result.items() if k != "communication"})
@@ -131,7 +135,8 @@ def run(agent, job, project, deadline):
             record = {"signature": sig, "plan": plan, "evidence": agent.code_evidence}
             store.prepare_job(job, discussion_assessment=record)
             return result
-        plan = agent._execute(job, project=project, stage="assessment", deadline=deadline, selected=lead)
+        plan = agent._execute(job, project=project, stage="assessment", deadline=deadline,
+                              selected=lead, cache_feedback=cache_feedback)
         project = agent.project_context
         sig = signature(job, project, lead[0])
         record = {"signature": sig, "plan": plan, "evidence": agent.code_evidence}

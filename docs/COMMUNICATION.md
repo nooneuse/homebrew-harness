@@ -95,7 +95,11 @@ Reasoning intensity remains an option of the selected model profile. A dedicated
 
 Before caching a proposal, `service_propose` checks it against the frozen discussion. `develop` needs a draft with text, a configured scope and acceptance criteria. Omitting the draft reuses an existing one. A replacement must stand on its own. A thread reply must reference a thread already observed by this round. Formal reviews use the fixed PR snapshot and the proposed findings, inheriting the previous findings when omitted.
 
+If an older discussion has no recorded findings list, ordinary comments can still proceed. To propose `APPROVE`, supply `findings` after reviewing the snapshot. An explicit empty list means the review found no issues. The usual coverage and test requirements still apply.
+
 The model receives validation errors in the phase that can correct them. Saved assessments and replies are checked again on reuse. The service rechecks publication conditions when applying a plan. If a newer comment, explicit reassessment or review snapshot supersedes a job, its failure stays on the job and cannot block the new round. A queued retry for an obsolete round does not delay the next one.
+
+If a maintenance budget change invalidates a queued assessment, the service schedules a fresh round when it retires that job. Restoring the old budget cannot revive a retired job. Paused discussions stay paused.
 
 A validated standalone `service_propose` completes its reasoning phase without an additional model acknowledgement. Prepared phase outputs retain input, prompt, model, Lead projection and evidence bindings so restart can reuse them. Ordinary source changes are returned as observations for reassessment; a change outside the actual knowledge basis does not discard the job. Fixed PR and Git candidate checks continue to bind their original versions.
 

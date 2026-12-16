@@ -370,8 +370,8 @@ class MaintenanceStore:
             fail(self, conn, job)
             return
         if job["kind"] == "discussion" and self.communication is not None:
-            row = self.communication.get("discussions", job["target"], conn)
-            if not self.communication.round_current(row, job):
+            row = self.communication.current_round_or_wake(conn, job)
+            if row is None:
                 return
             row.update(
                 state="blocked",
@@ -475,8 +475,7 @@ class MaintenanceStore:
                 ):
                     continue
                 if job["kind"] == "discussion" and self.communication is not None:
-                    row = self.communication.get("discussions", job["target"], conn)
-                    if not self.communication.round_current(row, job):
+                    if self.communication.current_round_or_wake(conn, job) is None:
                         self.put(conn, "jobs", {**job, "state": "stale"})
                         continue
                 if job["kind"] == "integration_assessment":
@@ -809,8 +808,7 @@ class MaintenanceStore:
                 if current["state"] == "failed":
                     self.fail_target(conn, current)
                 elif current["kind"] == "discussion" and self.communication is not None:
-                    row = self.communication.get("discussions", current["target"], conn)
-                    if not self.communication.round_current(row, current):
+                    if self.communication.current_round_or_wake(conn, current) is None:
                         current["state"] = "stale"
                 elif job["kind"] == "conversation":
                     message = self.get("messages", job["target"], conn)

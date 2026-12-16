@@ -812,14 +812,16 @@ class ServiceAgent:
                 }
                 context = after
 
-    def invalid_saved_output(self, error):
-        self.phase_feedback = {
+    @staticmethod
+    def invalid_saved_output(error):
+        return {
             "instruction": "Saved phase output no longer matches the current contract; submit a current candidate.",
             "error": error_message(error),
         }
 
     def _execute(
-        self, job, *, project=None, stage=None, deadline=None, selected=None, plan=None
+        self, job, *, project=None, stage=None, deadline=None, selected=None, plan=None,
+        cache_feedback=None,
     ):
         self.job, self.proposal = job, None
         self.project_context = project
@@ -876,7 +878,7 @@ class ServiceAgent:
             except RecoveryRequired:
                 raise
             except (ValueError, KeyError, TypeError) as error:
-                self.invalid_saved_output(error)
+                cache_feedback = self.invalid_saved_output(error)
             else:
                 self.code_evidence = dict(cached["evidence"])
                 self.proposal = candidate
@@ -1064,14 +1066,12 @@ class ServiceAgent:
                     messages.append({"role": "user", "content": json.dumps(update, ensure_ascii=False)})
 
         # Restoring a checkpoint must not overwrite the current reassessment feedback.
-        if self.phase_feedback:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": json.dumps(self.phase_feedback, ensure_ascii=False),
-                }
-            )
-            self.phase_feedback = None
+        # Cache errors belong only to this phase. A cache hit consumes them
+        # without discarding repository changes needed by a later phase.
+        for feedback in (self.phase_feedback, cache_feedback):
+            if feedback:
+                messages.append({"role": "user", "content": json.dumps(feedback, ensure_ascii=False)})
+        self.phase_feedback = None
 
         def save_phase(messages, todo, intent, phase):
             checkpoints = dict(

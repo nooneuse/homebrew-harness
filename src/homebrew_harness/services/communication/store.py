@@ -537,6 +537,18 @@ class CommunicationStore:
         return (row.get("last_job") == job["id"] and row["state"] != "paused"
                 and self.basis(row) == job["input"]["basis"])
 
+    def current_round_or_wake(self, conn, job):
+        """Return the current discussion or release it from an obsolete job."""
+        row = self.get("discussions", job["target"], conn)
+        if self.round_current(row, job):
+            return row
+        if row.get("last_job") == job["id"] and row["state"] == "assessing":
+            # Policy changes can invalidate a job without a new observation.
+            # A fresh epoch prevents reuse of its ID if the policy is reverted.
+            request_analysis(row)
+            self.put(conn, "discussions", row)
+        return None
+
     def queue_round(self, row, force=False):
         with self.db.write() as conn:
             self.runtime.store.guard(conn, self.runtime.header)
@@ -635,7 +647,7 @@ class CommunicationStore:
             self.validate_publication(conn, {
                 "id": job["target"], "subject": frozen["subject"], "seq": frozen["seq"],
                 "review_id": frozen.get("review_id"), "observed_basis": frozen.get("observed_pr"),
-                "projection": {"findings": result.get("findings", frozen["projection"]["findings"])},
+                "projection": {"findings": result.get("findings", frozen["projection"].get("findings"))},
             }, plan, owned=frozen.get("own_pr"))
         if result.get("findings") and not job["input"].get("review_id"):
             raise boundary_error(ValueError, "communication_contract",
@@ -686,7 +698,7 @@ class CommunicationStore:
         self.validate_evidence(job, result, conn)
         projection = {
             key: result.get(key, row["projection"].get(key, []))
-            for key in ("facts", "questions", "findings")
+            for key in ("facts", "questions")
         }
         projection["draft"] = (
             result.get("draft")
@@ -695,12 +707,16 @@ class CommunicationStore:
         )
         if projection["draft"] != row["projection"].get("draft"):
             row["draft_revision"] += 1
+        # Preserve unknown legacy findings across rounds until explicitly replaced.
+        findings = result.get("findings", row["projection"].get("findings"))
         if job["input"].get("review_id"):
-            for finding in projection["findings"]:
+            for finding in findings or []:
                 finding["review_id"] = job["input"]["review_id"]
         elif row["subject"]["kind"] == "change_request":
             # No new findings have passed validate_evidence in this mode.
-            projection["findings"] = copy.deepcopy(row["projection"].get("findings", []))
+            findings = copy.deepcopy(row["projection"].get("findings"))
+        if findings is not None:
+            projection["findings"] = findings
         row.update(
             projection=projection,
             assessed_input_revision=job["input"]["input_revision"],
@@ -952,9 +968,14 @@ class CommunicationStore:
             if snapshot["basis"] != row.get("observed_basis"):
                 raise boundary_error(ValueError, "communication_contract", "Review code basis changed.")
             if plan["event"] == "APPROVE":
+                findings = row["projection"].get("findings")
+                if not isinstance(findings, list):
+                    raise boundary_error(ValueError, "communication_contract",
+                        "Review findings are unknown. Submit an explicit findings list before approval."
+                    )
                 if not snapshot["coverage"]["complete"] or any(
                     f.get("status", "open") in {"open", "needs_explanation"}
-                    for f in row["projection"]["findings"]
+                    for f in findings
                 ):
                     raise boundary_error(ValueError, "communication_contract",
                         "Approval requires complete coverage and no unresolved findings."

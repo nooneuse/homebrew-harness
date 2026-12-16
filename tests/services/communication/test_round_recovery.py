@@ -7,7 +7,9 @@ from unittest.mock import patch
 
 from homebrew_harness.platforms.contracts import ObjectRef, SourceEvent
 from homebrew_harness.runtime.runtime_state import RecoveryRequired
+from homebrew_harness.services.communication import reasoning
 from homebrew_harness.services.job_contracts import JobContract
+from homebrew_harness.services.maintenance_store import MaintenanceStore
 from tests.runtime.test_interaction import eventually
 from tests.services.communication import test_reasoning as fixture
 from tests.services.communication import test_remediation as review
@@ -125,6 +127,19 @@ class RoundRecovery(unittest.TestCase):
         self.assertEqual(agent.run(job), first)
         self.assertEqual(len(self.peer.models), 1)
 
+    def test_valid_assessment_cache_keeps_planner_errors_out_of_the_reply(self):
+        _, store, job, agent = self.paused(split=True)
+        self.peer.proposals = [WAIT, {"communication": None}, {"communication": None}]
+        result = agent.run(job)
+        saved = store.ms.job_get(job["id"])
+        saved["discussion_assessment"]["plan"]["proposal"]["next_step"] = "develop"
+        saved["phase_outputs"].pop("reply")
+        store.ms.prepare_job(job, discussion_assessment=saved["discussion_assessment"],
+                             phase_outputs=saved["phase_outputs"], phase_checkpoints={})
+        self.assertEqual(agent.run(job), result)
+        self.assertEqual([r["model"] for r in self.peer.models], ["planner", "writer", "writer"])
+        self.assertNotIn("Saved phase output", str(self.peer.models[-1]["messages"]))
+
     def test_apply_retry_reuses_valid_phases_and_corrects_only_an_invalid_reply(self):
         _, store, job, agent = self.paused(split=True)
         self.peer.proposals = [WAIT, {"communication": None}, {"communication": None}]
@@ -200,6 +215,98 @@ class RoundRecovery(unittest.TestCase):
                 contract.validate(resolved)
         self.assertEqual(self.peer.writes, [])
 
+    def test_missing_findings_stay_unknown_until_explicitly_assessed(self):
+        _, did, communication = self.pr()
+        store = communication.store
+        with store.db.write() as conn:
+            row = store.get("discussions", did, conn)
+            del row["projection"]["findings"]
+            store.put(conn, "discussions", row)
+        job = self.claim_pr_round(store, did)
+        plan = reasoning.assessment(store.ms, job, WAIT)
+        approval = {"kind": "submit_review", "intent": "approve_review", "event": "APPROVE", "body": "Approved."}
+        with self.assertRaisesRegex(ValueError, "explicit findings"):
+            reasoning.reply(plan, {"communication": approval}, store.ms, job)
+        store.ms.finish(job, WAIT)
+        next_job = self.claim_pr_round(store, did)
+        contract = JobContract(store.ms, next_job)
+        with self.assertRaisesRegex(ValueError, "explicit findings"):
+            contract.validate({**WAIT, "communication": approval})
+        resolved = {**WAIT, "communication": approval, "findings": []}
+        self.assertEqual(contract.validate(resolved), resolved)
+        self.assertEqual(store.ms.finish(next_job, resolved)["state"], "completed")
+        self.assertEqual(store.get("discussions", did)["projection"]["findings"], [])
+        self.assertEqual(self.peer.writes, [])
+
+    def test_missing_legacy_findings_allow_ordinary_comments(self):
+        _, store, job, _ = self.paused()
+        del job["input"]["projection"]["findings"]
+        contract = JobContract(store.ms, job)
+        comment = {"kind": "post_comment", "intent": "followup", "body": "Thanks."}
+        for fields in ({}, {"findings": []}):
+            proposal = {**WAIT, "communication": comment, **fields}
+            self.assertEqual(contract.validate(proposal), proposal)
+
+    def test_restart_after_budget_change_resumes_the_pending_discussion(self):
+        self.peer.issue()
+        with patch.object(MaintenanceStore, "claim_job", return_value=None):
+            service = self.start()
+            did = self.discussion(service)
+            old = eventually(lambda: service.discussion(did).get("last_job"), 10)
+            self.assertEqual(service.job(old)["state"], "queued")
+            service.stop()
+            self.assertTrue(service.wait_closed(10))
+        service.store.configure_stopped_budgets(
+            service.id, {"maintenance": {"job_turns": 8}},
+            service.store.get(service.id)["revision"], "change-budget",
+        )
+        resumed = self.host.services.start(identity=service.id)
+        self.addCleanup(resumed.wait_closed, 10)
+        self.addCleanup(resumed.stop)
+        eventually(lambda: resumed.discussion(did)["processed_seq"] == 1, 10)
+        self.assertEqual(resumed.job(old)["state"], "stale")
+        self.assertEqual(resumed.discussion(did)["state"], "waiting_participant")
+        self.assertEqual(len(self.peer.models), 1)
+
+    def test_reverting_the_budget_cannot_reuse_a_stale_round(self):
+        _, store, first, _ = self.paused()
+        with patch("homebrew_harness.services.maintenance_store.backoff", return_value=0):
+            store.ms.finish(first, error=ValueError("Retry later."))
+
+        def replace(old):
+            self.assertIsNone(store.ms.claim_job())
+            self.assertEqual(store.ms.job_get(old["id"])["state"], "stale")
+            row = store.get("discussions", old["target"])
+            self.assertEqual((row["state"], row["ready_after"]), ("ready_to_assess", 0))
+            self.assertEqual(row["analysis_epoch"], old["input"]["epoch"] + 1)
+            return store.queue_round(row, force=True)
+
+        with patch.dict(store.ms.policy, job_turns=8):
+            second = replace(first)
+        third = replace(second)
+        self.assertNotEqual(first["id"], third["id"])
+        claimed = store.ms.claim_job()
+        self.assertEqual(claimed["id"], third["id"])
+        self.assertEqual(store.ms.finish(claimed, WAIT)["state"], "completed")
+        self.assertIsNone(store.ms.claim_job())
+
+    def test_policy_drift_wakes_only_the_discussion_owned_by_the_failed_job(self):
+        _, store, job, _ = self.paused()
+        original = store.ms.policy["job_turns"]
+        for turns, error, expected in [(8, ValueError("Retry later."), "stale"), (original, TimeoutError(), "failed")]:
+            with patch.dict(store.ms.policy, job_turns=turns):
+                old = store.ms.finish(job, error=error)
+                self.assertEqual(old["state"], expected)
+                row = store.get("discussions", job["target"])
+                self.assertEqual((row["state"], row["ready_after"]), ("ready_to_assess", 0))
+                store.queue_round(row, force=True)
+                job = store.ms.claim_job()
+                current = store.get("discussions", job["target"])
+                with store.db.write() as conn:
+                    store.ms.fail_target(conn, old)
+                self.assertEqual(store.get("discussions", job["target"]), current)
+        self.assertEqual(store.ms.finish(job, WAIT)["state"], "completed")
+
     def test_late_failure_cannot_block_new_comment_in_live_service(self):
         self.peer.issue()
         self.peer.hold = threading.Event()
@@ -237,6 +344,7 @@ class RoundRecovery(unittest.TestCase):
         row = self.comment(store, job)
         self.assertIsNone(store.ms.claim_job())
         self.assertEqual(store.ms.job_get(job["id"])["state"], "stale")
+        self.assertEqual(store.get("discussions", job["target"]), row)
         store.queue_round(row, force=True)
         current = store.ms.claim_job()
         store.ms.finish(current, error=TimeoutError())
