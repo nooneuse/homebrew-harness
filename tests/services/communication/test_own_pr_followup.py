@@ -90,6 +90,19 @@ class OwnPRFollowup(unittest.TestCase):
             store.link_delivery(conn, action)
         self.assertEqual(store.get("discussions", row["id"]), current)
 
+    def test_publication_during_assessment_wakes_a_new_round_after_old_failure(self):
+        _, store, _, _, row, action = self.owned()
+        self.feedback(store, row)
+        store.queue_round(row, force=True)
+        job = store.ms.claim_job()
+        with store.db.write() as conn:
+            current = store.get("discussions", row["id"], conn)
+            followup.publication(store, conn, current, {**action, "id": "another_publication"})
+        store.ms.finish(job, error=TimeoutError())
+        latest = store.get("discussions", row["id"])
+        self.assertEqual(latest["state"], "ready_to_assess")
+        self.assertNotEqual(store.queue_round(latest)["id"], job["id"])
+
     def test_feedback_admits_native_repair_without_replacing_work_or_requirements(self):
         service, store, work, candidate, row, _ = self.owned()
         source = self.feedback(store, row)

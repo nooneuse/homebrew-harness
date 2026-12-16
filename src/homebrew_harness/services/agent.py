@@ -1,7 +1,8 @@
 """Narrow service reasoning on the existing prepared Agent Loop."""
 
 from homebrew_harness.runtime.limits import current_limits
-from homebrew_harness.runtime.errors import boundary_error
+from homebrew_harness.runtime.errors import boundary_error, error_message
+from homebrew_harness.runtime.runtime_state import RecoveryRequired
 
 import json
 import copy
@@ -132,6 +133,14 @@ class ServiceAgent:
                 properties[name] = {
                     key: item for key, item in value.items() if key != "pattern"
                 }
+            if self.job and self.job["kind"] == "discussion" and function.get("name") == "service_propose":
+                stage = getattr(self, "stage", None)
+                if stage != "reply":
+                    function["description"] += (
+                        " For develop, supply a draft with text, policy scope and acceptance or reuse a complete draft."
+                    )
+                if stage != "assessment":
+                    function["description"] += " For reply_thread, use a thread_id from this round's history."
             if self.job and self.job["kind"] != "conversation":
                 if function.get("name") == "service_manage_execution":
                     properties["operation"]["enum"] = [
@@ -803,6 +812,12 @@ class ServiceAgent:
                 }
                 context = after
 
+    def invalid_saved_output(self, error):
+        self.phase_feedback = {
+            "instruction": "Saved phase output no longer matches the current contract; submit a current candidate.",
+            "error": error_message(error),
+        }
+
     def _execute(
         self, job, *, project=None, stage=None, deadline=None, selected=None, plan=None
     ):
@@ -849,26 +864,19 @@ class ServiceAgent:
         if valid(cached, self.phase_signature, project, root):
             try:
                 if stage == "assessment":
-                    from .communication.reasoning import assessment
+                    from .communication.reasoning import restore_assessment
 
-                    candidate = assessment(
-                        self.store,
-                        job,
-                        {
-                            **cached["candidate"]["proposal"],
-                            "reply_required": cached["candidate"]["reply_required"],
-                        },
-                    )
+                    candidate = restore_assessment(self.store, job, cached["candidate"])
                 elif stage == "reply":
                     from .communication.reasoning import reply
 
                     candidate = reply(plan, cached["candidate"], self.store, job)
                 else:
                     candidate = contract.validate(cached["candidate"])
-            except (ValueError, KeyError, TypeError):
-                self.phase_feedback = {
-                    "instruction": "Saved phase output no longer matches the current contract; submit a current candidate."
-                }
+            except RecoveryRequired:
+                raise
+            except (ValueError, KeyError, TypeError) as error:
+                self.invalid_saved_output(error)
             else:
                 self.code_evidence = dict(cached["evidence"])
                 self.proposal = candidate
@@ -1063,6 +1071,7 @@ class ServiceAgent:
                     "content": json.dumps(self.phase_feedback, ensure_ascii=False),
                 }
             )
+            self.phase_feedback = None
 
         def save_phase(messages, todo, intent, phase):
             checkpoints = dict(

@@ -531,6 +531,12 @@ class CommunicationStore:
         with self.db.connection() as c:
             return query(c)
 
+    def round_current(self, row, job):
+        # The basis includes non-echo input, explicit reassessments, the
+        # requirements draft, review snapshot, publication and policy.
+        return (row.get("last_job") == job["id"] and row["state"] != "paused"
+                and self.basis(row) == job["input"]["basis"])
+
     def queue_round(self, row, force=False):
         with self.db.write() as conn:
             self.runtime.store.guard(conn, self.runtime.header)
@@ -548,12 +554,18 @@ class CommunicationStore:
                 return None
             if not force and row.get("ready_after", 0) > time.time():
                 return None
-            running = conn.execute(
-                "SELECT 1 FROM records WHERE section='service_jobs_model' AND owner=? AND json_extract(value,'$.kind')='discussion' AND json_extract(value,'$.target')=? AND json_extract(value,'$.state') IN ('queued','running')",
+            active = conn.execute(
+                "SELECT key,json_extract(value,'$.state') FROM records WHERE section='service_jobs_model' AND owner=? AND json_extract(value,'$.kind')='discussion' AND json_extract(value,'$.target')=? AND json_extract(value,'$.state') IN ('queued','running')",
                 ("service:" + self.id, row["id"]),
-            ).fetchone()
-            if running:
-                return None
+            ).fetchall()
+            for identity, state in active:
+                if state == "running":
+                    return None
+                queued = self.ms.get("jobs", identity, conn)
+                if self.round_current(row, queued):
+                    return None
+                # An old retry's backoff must not delay a new observation.
+                self.ms.put(conn, "jobs", {**queued, "state": "stale"})
             basis = self.basis(row)
             history = self.history(row, conn, after=row["processed_seq"])
             if not history and not force:
@@ -616,9 +628,15 @@ class CommunicationStore:
                         raise boundary_error(ValueError, "communication_contract",
                             "Discussion candidate cites an unknown source."
                         )
-        if ((job["input"].get("observed_pr") or {}).get("state") == "closed"
-                and (result.get("communication") or {}).get("kind") == "submit_review"):
-            raise boundary_error(ValueError, "communication_contract", "A closed PR permits discussion, not a new code review.")
+        frozen = job["input"]
+        if plan := result.get("communication"):
+            # The effective findings are the proposed replacement, or the
+            # frozen list when omitted. Never consult later comments here.
+            self.validate_publication(conn, {
+                "id": job["target"], "subject": frozen["subject"], "seq": frozen["seq"],
+                "review_id": frozen.get("review_id"), "observed_basis": frozen.get("observed_pr"),
+                "projection": {"findings": result.get("findings", frozen["projection"]["findings"])},
+            }, plan, owned=frozen.get("own_pr"))
         if result.get("findings") and not job["input"].get("review_id"):
             raise boundary_error(ValueError, "communication_contract",
                 "Code findings require a fixed review snapshot; use facts for issue observations."
@@ -923,10 +941,9 @@ class CommunicationStore:
 
     def validate_anchors(self, row, plan, conn):
         snapshot = None
-        if (
-            row["subject"]["kind"] == "change_request"
-            and plan["kind"] == "submit_review"
-        ):
+        if plan["kind"] == "submit_review":
+            if row["subject"]["kind"] != "change_request":
+                raise boundary_error(ValueError, "communication_contract", "A code review requires a PR.")
             if (row.get("observed_basis") or {}).get("state") == "closed":
                 raise boundary_error(ValueError, "communication_contract", "A closed PR permits discussion, not a new code review.")
             if not row.get("review_id"):
@@ -952,8 +969,10 @@ class CommunicationStore:
                     raise boundary_error(ValueError, "communication_contract", "Inline comment is outside the fixed diff.")
         if plan["kind"] == "reply_thread":
             found = conn.execute(
-                "SELECT 1 FROM records WHERE section='service_events' AND owner=? AND json_extract(value,'$.discussion_id')=? AND cast(json_extract(value,'$.content.metadata.thread_id') AS TEXT)=? LIMIT 1",
-                ("service:" + self.id, row["id"], plan["thread_id"]),
+                "SELECT 1 FROM records WHERE section='service_events' AND owner=? "
+                "AND json_extract(value,'$.discussion_id')=? AND json_extract(value,'$.sequence')<=? "
+                "AND cast(json_extract(value,'$.content.metadata.thread_id') AS TEXT)=? LIMIT 1",
+                ("service:" + self.id, row["id"], row["seq"], plan["thread_id"]),
             ).fetchone()
             if not found:
                 raise boundary_error(ValueError, "communication_contract",
@@ -961,13 +980,8 @@ class CommunicationStore:
                 )
         return snapshot
 
-    def plan(self, conn, row, proposal):
-        validate_plan(proposal)
-        validate_public_questions(proposal, row["projection"])
+    def validate_publication(self, conn, row, proposal, *, owned):
         if proposal["intent"] == "own_pr_reply":
-            from .followup import context
-
-            owned = context(self, row, conn)
             if owned is None:
                 raise ValueError("own_pr_reply applies only to this Service's confirmed PR and Work.")
             observed = row.get("observed_basis") or {}
@@ -975,9 +989,17 @@ class CommunicationStore:
                 raise ValueError("Reobserve the current open PR before proposing an own-PR reply.")
         if proposal["kind"] not in self.policy["enabled_actions"]:
             raise boundary_error(ValueError, "communication_contract", "Communication operation is disabled by host policy.")
+        return self.validate_anchors(row, proposal, conn)
+
+    def plan(self, conn, row, proposal):
+        from .followup import context
+
+        validate_plan(proposal)
+        validate_public_questions(proposal, row["projection"])
         if row["state"] in {"paused", "blocked"}:
             raise boundary_error(ValueError, "communication_contract", "Discussion is not accepting publication.")
-        snapshot = self.validate_anchors(row, proposal, conn)
+        owned = context(self, row, conn) if proposal["intent"] == "own_pr_reply" else None
+        snapshot = self.validate_publication(conn, row, proposal, owned=owned)
         pending = conn.execute(
             "SELECT value FROM records WHERE section='service_communication_actions' AND owner=? AND json_extract(value,'$.discussion_id')=? AND json_extract(value,'$.state') IN ('awaiting_approval','queued','started','unknown')",
             ("service:" + self.id, row["id"]),
