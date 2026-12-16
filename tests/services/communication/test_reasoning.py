@@ -266,11 +266,80 @@ class DiscussionReasoning(unittest.TestCase):
         self.assertEqual(self.peer.writes, [])
         self.assertFalse(service.work.list()['items'])
 
+    def test_short_reply_preview_points_to_full_question_history_before_replacement(self):
+        self.models()
+        service = self.start(model_profile='reply')
+        service.pause('all')
+        store, job = self.active(service)
+        agent = service.runtime.maintenance.agent
+        questions = [
+            {'id': key, 'text': text, 'recipient': recipient, 'status': status,
+             'sources': job['input']['events']}
+            for key, text, recipient, status in [
+                ('utf', 'UTF-8 only?', 'requester', 'open'),
+                ('ci', 'Choose the CI runner.', 'maintainer', 'open'),
+                ('os', 'Which OS?', 'requester', 'resolved'),
+            ]
+        ]
+        self.peer.proposals = [{**self.plan(reply=False), 'questions': questions}]
+        store.ms.finish(job, agent.run(job))
+        store, answer = self.active(service, 'OK', identity=2, kind='comment')
+
+        def update_from_record(request):
+            page = json.loads(agent.read('discussions', answer['target']))
+            full = json.loads(page['text'])['projection']['questions']
+            full[0]['status'] = 'resolved'
+            full[0]['sources'].extend(answer['input']['events'])
+            return {**self.plan(internal=True, reply=False), 'questions': full}
+
+        self.peer.proposals = [update_from_record]
+        store.ms.finish(answer, agent.run(answer))
+        messages = self.peer.models[-1]['messages']
+        payload = next(json.loads(m['content'])['input'] for m in messages
+                       if m['role'] == 'user' and m['content'].startswith('{"job":'))
+        self.assertEqual(payload['open_requester_questions'], [{'id': 'utf', 'text': 'UTF-8 only?'}])
+        self.assertEqual(payload['question_context']['total'], 3)
+        self.assertIn('service_read(kind="discussions", identity=job.target)',
+                      payload['question_context']['instruction'])
+        self.assertIn('replaces the entire list', payload['question_context']['instruction'])
+        self.assertIn('sources', payload['question_context']['instruction'])
+        saved = store.get('discussions', answer['target'])['projection']['questions']
+        self.assertEqual(saved, [{**questions[0], 'status': 'resolved',
+                                  'sources': questions[0]['sources'] + answer['input']['events']},
+                                 *questions[1:]])
+        self.assertEqual([request.kind for request in service.requests()], ['discussion_information'])
+        self.assertEqual(self.peer.writes, [])
+
+    def test_only_maintainer_questions_still_have_context_for_custom_assessor_only(self):
+        self.models()
+        prompt = self.root / 'assessment.md'
+        prompt.write_text('Assess the next step.')
+        service = self.start(model_profile='reply', prompt_files={'assessment': str(prompt)})
+        service.pause('all')
+        store, job = self.active(service)
+        agent = service.runtime.maintenance.agent
+        self.peer.proposals = [self.plan(internal=True, reply=False)]
+        store.ms.finish(job, agent.run(job))
+        store, answer = self.active(service, 'Thanks', identity=2, kind='comment')
+        plan = self.plan(internal=True)
+        original = plan.pop('questions')
+        self.peer.proposals = [plan, {'communication': None}]
+        self.assertEqual(agent.run(answer)['questions'], original)
+        planner, writer = self.peer.models[-2:]
+        payload = next(json.loads(m['content'])['input'] for m in planner['messages']
+                       if m['role'] == 'user' and m['content'].startswith('{"job":'))
+        self.assertEqual(payload['question_context']['total'], 1)
+        self.assertNotIn('open_requester_questions', payload)
+        self.assertNotIn('question_context', str(writer['messages']))
+        self.assertNotIn(original[0]['text'], str(writer['messages']))
+
     def test_combined_model_can_leave_a_question_open_after_thanks(self):
         question = {'id': 'os', 'text': 'Which OS?', 'recipient': 'requester', 'status': 'open'}
         plan = {'next_step': 'wait', 'reason': 'Missing OS.', 'alignment': 'Fits.',
                 'questions': [question], 'facts': [], 'findings': [], 'draft': None}
-        self.peer.proposals = [plan, {**plan, 'reason': 'Thanks did not specify an OS.'}]
+        unchanged = {**plan, 'reason': 'Thanks did not specify an OS.'}
+        del unchanged['questions']
+        self.peer.proposals = [plan, unchanged]
         service = self.start()
         service.pause('all')
         store, job = self.active(service)
@@ -279,6 +348,7 @@ class DiscussionReasoning(unittest.TestCase):
         store, reply = self.active(service, '谢谢！', identity=2, kind='comment')
         store.ms.finish(reply, agent.run(reply))
         self.assertEqual(len(self.peer.models), 2)
+        self.assertIn('question_context', str(self.peer.models[-1]['messages']))
         row = store.get('discussions', reply['target'])
         self.assertEqual(row['reason'], 'Thanks did not specify an OS.')
         self.assertEqual(row['projection']['questions'], [question])
@@ -299,6 +369,7 @@ class DiscussionReasoning(unittest.TestCase):
         payload = next(json.loads(m['content'])['input'] for m in self.peer.models[-1]['messages']
                        if m['role'] == 'user' and m['content'].startswith('{"job":'))
         self.assertEqual(payload['open_requester_question_count'], 1)
+        self.assertEqual(payload['question_context']['total'], 1)
         self.assertNotIn('open_requester_questions', payload)
         self.assertEqual(payload['source_previews'][-1]['text'], 'OK')
         first = json.loads(agent.read('discussions', answer['target']))
