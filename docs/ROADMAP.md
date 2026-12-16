@@ -1,0 +1,43 @@
+# Roadmap for unattended repository maintenance
+
+[简体中文](ROADMAP.zh-CN.md) · [Hosting guide](HOSTING.md)
+
+Once a user selects a GitHub repository, delegates authority and defines acceptance criteria on their machine, the service should follow issues, implement changes, verify them and follow PRs. Ask the right person when essential facts are missing, authority is insufficient or a decision requires a trade-off.
+
+The model interprets context, chooses tools, evaluates progress and proposes next steps. The harness supplies tools, enforces permissions and resource limits, saves recoverable state and checks results against execution receipts. Before adding a rule, distinguish a verifiable constraint from a judgment that requires context.
+
+The four phases below cover five work items in priority order. See [Services](SERVICES.md) for current deployment options.
+
+## Phase 1 · P0 · Correct misleading behavior
+
+Let the model interpret new comments in context, including short confirmations and thanks. Reuse valid evidence on retries of the same job. Align prompts, tool schemas and runtime behavior for phase completion, read offsets and versioned pagination.
+
+**Check** that the model sees an open scope question and the reply “OK” together and can decide whether the question is resolved. Development guidance should match available tools. Unicode source and record pages should join correctly or report a version mismatch.
+
+## Phase 2 · P0 · Keep independent work moving
+
+Prefer isolated workspaces. Let long assessments, repeated failures and requests for human input yield execution time and resume from saved progress. Preserve authorization and execution receipts.
+
+**Check** that B finishes development while A waits for a reply, other discussions and reviews progress during a stalled assessment, and restarts avoid duplicate publication.
+
+## Phase 3 · P1 · Reduce human intervention and model overhead
+
+### Delegate routine actions within an agreed scope
+
+Preview hosting presets that specify which clarifications, development work, tests, PR publications and CI repairs are authorized. Consolidate repeated approvals. Preserve human decisions about project direction, expanded authority and repository policy.
+
+### Make tool use more efficient
+
+Offer task-specific tools and structured proposal parameters. Load evidence on demand and reduce repeated history and ineffective retries. Measure total usage per completed task alongside verification quality.
+
+**Check** that the same routine issues need fewer manual actions and redundant calls under the same policy. Required checks and authorization boundaries must still hold.
+
+## Phase 4 · P2 · Simplify setup and supervision
+
+Guide users through configuration and review in conversation. Show recent deliveries, active work, pending decisions, failures and usage together. Link each pending decision to the original request and evidence.
+
+**Check** that a first-time user can set up hosting, understand a blocker, answer a question and confirm that work resumed without knowing internal record types.
+
+## Measuring progress
+
+Hold the repository, task set and authorization policy constant. Track the share completed without intervention, interventions per issue, total tokens per delivered PR, time stalled by failures and tool call failure rate. Separate external waits from failures, include retry and failure costs, and flag missing usage data.
