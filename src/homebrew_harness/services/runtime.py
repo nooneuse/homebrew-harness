@@ -16,7 +16,7 @@ from homebrew_harness.runs.spec import TERMINAL
 from .control import ControlServer
 from .protocol import validate_method, MAINTENANCE_COMMANDS, MAINTENANCE_QUERIES
 from .spec import ServiceSpec, runtime_binding, fingerprint, request_key
-from .work_workspaces import ISOLATED_ROOT, is_owned_workspace, prepare_work_workspace
+from .work_workspaces import ISOLATED_ROOT, is_owned_workspace, prepare_work_workspace, run_storage
 
 
 class _RunAdmissionChanged(Exception):
@@ -444,10 +444,9 @@ class ServiceRuntime:
                     raise ValueError("Service Run workspaces are closing.")
                 from homebrew_harness.api.core import Harness
 
-                self.children[str(workspace)] = Harness(
-                    workdir=workspace,
-                    config=saved_config(self.store.get(self.id)["config"]),
-                )
+                config = saved_config(self.store.get(self.id)["config"])
+                with run_storage(self, work):
+                    self.children[str(workspace)] = Harness(workdir=workspace, config=config)
             return self.children[str(workspace)]
 
     def _release_finished_children(self):

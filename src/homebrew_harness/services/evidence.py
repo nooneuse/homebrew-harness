@@ -1,16 +1,31 @@
 """Freeze native execution facts for a particular service work version."""
 
 import json
+from contextlib import closing
 
 from .protocol import request_key
+from .work_workspaces import run_storage
+
+
+def _receipt_pages(runtime, work, child, native):
+    # Only the producer touches the source. Exceptions in the consumer's
+    # service transaction must never be attributed to the private database.
+    from homebrew_harness.runtime.limits import current_limits
+
+    with run_storage(runtime, work), child.store.backend().connection() as source:
+        cursor = source.execute(
+            "SELECT value FROM records WHERE section='test_receipts' "
+            "AND (owner=? OR json_extract(value,'$.scope.run_id')=?) ORDER BY rowid",
+            ("lead:" + native["session_id"], native["id"]))
+        while rows := cursor.fetchmany(current_limits().evidence_page_rows):
+            yield rows
 
 
 def collect(runtime, work):
     """Collect every owned receipt in bounded, independently readable pages."""
-    from homebrew_harness.runtime.limits import current_limits
     child = runtime.child_for(work)
-    native = child.run_store.get(work["run_id"])
-    checkpoint = "lead:" + native["session_id"]
+    with run_storage(runtime, work):
+        native = child.run_store.get(work["run_id"])
     fields = ("run_id", "recipe", "selection", "test_scope", "status", "exit_code",
               "source_stable", "fingerprint", "role", "task_id", "grant_id", "elapsed_seconds",
               "execution_backend", "isolation", "error", "verification_basis", "executed_at")
@@ -18,27 +33,27 @@ def collect(runtime, work):
     store = runtime.maintenance.store
     authority_revision = (work.get("authority") or {}).get("requirements_revision", work["requirements_revision"])
     pages, count, passed, failed = [], 0, 0, 0
-    with child.store.backend().connection() as source, store.db.write() as conn:
-        runtime.store.guard(conn, runtime.header)
-        cursor = source.execute(
-            "SELECT value FROM records WHERE section='test_receipts' "
-            "AND (owner=? OR json_extract(value,'$.scope.run_id')=?) ORDER BY rowid",
-            (checkpoint, native["id"]))
-        while rows := cursor.fetchmany(current_limits().evidence_page_rows):
-            receipts = [{k: v for k, v in json.loads(raw).items() if k in fields} for (raw,) in rows]
-            page_id = identity + "_page_" + str(len(pages))
-            store.put(conn, "evidence", {"id": page_id, "page_of": identity,
-                "work_id": work["id"], "run_id": native["id"], "requirements_revision": authority_revision,
-                "test_receipts": receipts, "receipts_complete": True})
-            pages.append(page_id)
-            count += len(receipts)
-            passed += sum(r['status'] == 'passed' for r in receipts)
-            failed += sum(r['status'] == 'failed' for r in receipts)
-        evidence = {"id": identity, "work_id": work["id"], "run_id": native["id"],
-            "requirements_revision": authority_revision, "state": native["status"],
-            "finalized_at": native["finalized_at"], "test_receipts": [], "receipt_pages": pages,
-            "receipt_count": count, "receipts_complete": True, "result": native.get("last_outcome")}
-        store.put(conn, "evidence", evidence)
+    with closing(_receipt_pages(runtime, work, child, native)) as batches:
+        # Open the Run and fetch the first page before taking the shared write lock.
+        rows = next(batches, None)
+        with store.db.write() as conn:
+            runtime.store.guard(conn, runtime.header)
+            while rows:
+                receipts = [{k: v for k, v in json.loads(raw).items() if k in fields} for (raw,) in rows]
+                page_id = identity + "_page_" + str(len(pages))
+                store.put(conn, "evidence", {"id": page_id, "page_of": identity,
+                    "work_id": work["id"], "run_id": native["id"], "requirements_revision": authority_revision,
+                    "test_receipts": receipts, "receipts_complete": True})
+                pages.append(page_id)
+                count += len(receipts)
+                passed += sum(r['status'] == 'passed' for r in receipts)
+                failed += sum(r['status'] == 'failed' for r in receipts)
+                rows = next(batches, None)
+            evidence = {"id": identity, "work_id": work["id"], "run_id": native["id"],
+                "requirements_revision": authority_revision, "state": native["status"],
+                "finalized_at": native["finalized_at"], "test_receipts": [], "receipt_pages": pages,
+                "receipt_count": count, "receipts_complete": True, "result": native.get("last_outcome")}
+            store.put(conn, "evidence", evidence)
     return {"id": identity, "run_id": native["id"], "requirements_revision": authority_revision,
             "receipt_count": count, "receipts_complete": True, "passed": passed, "failed": failed}
 

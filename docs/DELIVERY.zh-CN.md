@@ -8,9 +8,11 @@ Service 的可选交付功能把已完成开发的工作组织为固定 Git 候�
 
 ## 交接重试
 
-交付线程在交接时读不到某个 Work 的 Run，会逐步延长该 Work 的重试间隔，其他候选可以继续推进。`service.health()["issues"]` 中的 `handoff_failed` 会在 `target` 标明 Work ID，并给出错误、发生次数和下次重试时间。故障期间服务可以保持运行，健康视图会显示 `ready=false`。Work 列表中也可查看 `handoff_failure`。
+交付线程在交接时无法打开某个 Work 的独立工作区，或无法访问其中的进度、快照和执行证据时，会逐步延长该 Work 的重试间隔，其他候选可以继续推进。共享模式下的独立修复工作区也适用。`service.health()["issues"]` 中的 `handoff_failed` 会在 `target` 标明 Work ID，并给出错误、发生次数和下次重试时间。故障期间服务可以保持运行，健康视图会显示 `ready=false`。Work 列表仅在 `review` 状态下显示当前版本的 `handoff_failure`。
 
 恢复访问后，交付线程会先核对原有的 Run、交接记录和 ChangeSet，再准备候选。Work 更新到新版本后，无需等待旧版本的重试时间。共享存储需要恢复或服务失去执行所有权时，仍按服务级故障处理。
+
+如果准备候选时失败（例如没有代码差异），ChangeSet 会保留失败原因。保存的进度和执行证据确认同一 Run、同一需求版本已完成交接后，交付线程就不再每轮重开工作区。Work 或 ChangeSet 版本变化、服务重启后都会重新核对。
 
 ## 配置与合并责任
 

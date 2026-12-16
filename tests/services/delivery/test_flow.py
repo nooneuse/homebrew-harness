@@ -236,18 +236,15 @@ class FlowTests(unittest.TestCase):
         self.assertIn("no candidate changes", failed["error_detail"])
         self.assertIsNone(failed.get("candidate"))
         self.assertEqual(service.store.get(service.id)["state"], "running")
-        child_for = service.runtime.child_for
-
-        def unavailable(work):
-            if work["id"] == empty.id:
-                raise OSError("Cannot reopen the completed workspace")
-            return child_for(work)
-
-        with patch.object(service.runtime, "child_for", unavailable):
-            eventually(lambda: service.store.work(empty.id).get("handoff_failure"), 10)
-        eventually(lambda: "handoff_failure" not in service.store.work(empty.id), 10)
+        service.pause("all")
+        with patch.object(delivery, "_ensure_handoff") as check:
+            for _ in range(3):
+                self.assertEqual(delivery.ensure_handoffs(), set())
+            check.assert_not_called()
+        self.assertNotIn("handoff_failure", service.store.work(empty.id))
         self.assertEqual(delivery.store.get("changesets", failed["id"])["error_detail"],
                          failed["error_detail"])
+        service.resume()
         self.peer.coding_value = "2\n"
         next_work = service.work.submit("Update the value.")
         eventually(lambda: any(r["work_id"] == next_work.id and r.get("candidate")

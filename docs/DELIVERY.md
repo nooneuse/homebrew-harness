@@ -8,9 +8,11 @@ Optional Service delivery turns completed development into a fixed Git candidate
 
 ## Handoff retries
 
-If delivery cannot read a Work's Run during handoff, it backs off and retries that Work while other candidates continue. `service.health()["issues"]` reports `handoff_failed` with the Work ID in `target`, the error, the number of occurrences and the next retry time. The service can be running with `ready=false` while this issue is active. The Work list also exposes `handoff_failure` for diagnosis.
+If delivery cannot open a private Run workspace or access its progress, snapshot or execution evidence during handoff, it backs off and retries that Work while other candidates continue. This includes private repair workspaces in shared mode. `service.health()["issues"]` reports `handoff_failed` with the Work ID in `target`, the error, the number of occurrences and the next retry time. The service can be running with `ready=false` while this issue is active. The Work list shows `handoff_failure` only for the current revision in `review`.
 
 After access returns, delivery checks the existing Run, handoff and ChangeSet before preparing a candidate. A new Work revision can proceed without waiting for the previous revision's retry. Shared storage recovery and loss of service ownership still require service-level handling.
+
+If preparation fails before producing a candidate (for example, an empty diff), the ChangeSet retains that failure. Once saved progress and execution evidence confirm a completed handoff for the same Run and requirements, delivery stops reopening the workspace on every scan. A Work or ChangeSet revision change or a service restart triggers a fresh check.
 
 ## Configuration
 

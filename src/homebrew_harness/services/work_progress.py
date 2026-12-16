@@ -5,6 +5,7 @@ import time
 
 from homebrew_harness.services.protocol import request_key
 from homebrew_harness.storage.work_snapshot import freeze, verify
+from .work_workspaces import run_storage
 
 
 def current(runtime, work):
@@ -116,9 +117,10 @@ def accept(runtime, work, progress):
 
 def import_run(runtime, work, native, *, completed_only=False):
     child = runtime.child_for(work)
-    values = child.store.items(
-        "run_work_progress", owner="lead:" + native["session_id"]
-    )
+    with run_storage(runtime, work):
+        values = child.store.items(
+            "run_work_progress", owner="lead:" + native["session_id"]
+        )
     for progress in sorted(values.values(), key=lambda value: value["created_at"]):
         if progress["run_id"] != native["id"]:
             continue
@@ -147,6 +149,8 @@ def import_run(runtime, work, native, *, completed_only=False):
         identity = "handoff_" + request_key(
             "completed-work", runtime.id, work["id"] + ":" + native["id"]
         )
+        with run_storage(runtime, work):
+            source = freeze(child.workdir, identity, native["spec"]["snapshot_limits"])
         progress = {
             "id": identity,
             "service_id": runtime.id,
@@ -163,9 +167,7 @@ def import_run(runtime, work, native, *, completed_only=False):
             "write_paths": list(native["spec"]["write_paths"]),
             "included_inputs": [],
             "evidence_refs": [],
-            "source": freeze(
-                child.workdir, identity, native["spec"]["snapshot_limits"]
-            ),
+            "source": source,
         }
         accept(runtime, work, progress)
     if native["status"] in {"completed", "failed", "cancelled"} and native.get(
@@ -212,11 +214,12 @@ def route(runtime, work):
     ):
         return True
     child = runtime.child_for(work)
-    native = child.run_store.get(record["run_id"])
-    if not native.get("cleanup_complete") or not native.get("finalized_at"):
-        if native["status"] in {"completed", "failed", "cancelled"}:
-            child.runs.get(native["id"], control=True).supervise()
-        return True
+    with run_storage(runtime, work):
+        native = child.run_store.get(record["run_id"])
+        if not native.get("cleanup_complete") or not native.get("finalized_at"):
+            if native["status"] in {"completed", "failed", "cancelled"}:
+                child.runs.get(native["id"], control=True).supervise()
+            return True
     with runtime.store.db.write() as conn:
         runtime.store.guard(conn, runtime.header)
         latest = runtime.store.db._get(conn, "service_work", work["id"])

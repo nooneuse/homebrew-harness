@@ -48,6 +48,10 @@ class ServiceStore:
 
     @staticmethod
     def summary(value):
+        failure = value.get("handoff_failure")
+        if failure and (value["state"] != "review" or failure["revision"] != value["revision"]):
+            value = value.copy()
+            del value["handoff_failure"]
         return {
             **{
                 k: v
