@@ -6,6 +6,8 @@ A composable Python agent runtime for interactive development, local delegation,
 
 The model proposes an action, the runtime executes the corresponding tool, and the result becomes input for the next turn. Tasks, Goals, Workflows, and Agent Teams organize work around this shared loop.
 
+For long-running GitHub maintenance, see the [hosting guide](docs/HOSTING.md) and [roadmap](docs/ROADMAP.md).
+
 ## Features
 
 | Area | Capabilities |

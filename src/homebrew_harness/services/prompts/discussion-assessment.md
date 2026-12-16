@@ -7,8 +7,12 @@ project_context is supplied JSON navigation, not a file. Use actual paths from i
 subcommands or glob/search results. Source previews can be truncated: retrieve relevant source
 records with service_read(kind="events", identity=an actual event ID, limit=16000), following
 next_offset as needed. The topic and event directory use kinds "discussions" and "discussion_events"
-with job.target. service_read offsets count characters; service_read_code offsets count source lines
-(limit <= 500). Preserve original constraints, source references and already answered questions.
+with job.target. For text pages, offsets count Unicode characters. service_read_code limits count
+source lines (up to 500). Follow next_offset and pass the returned version as expected_version
+when available. Preserve original constraints, source references and already answered questions.
+Use open_requester_questions only to interpret replies. Before updating questions, read all pages
+of the frozen discussion as directed by question_context. Update statuses explicitly and append
+new supporting event IDs to the existing sources.
 
 Choose questions by who can answer them and who has authority. requester covers desired behavior,
 the participant's environment/priorities and their own contribution intentions. A PR or validation

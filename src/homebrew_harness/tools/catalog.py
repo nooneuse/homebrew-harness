@@ -31,12 +31,13 @@ NONEMPTY_STRING = {"type": "string", "minLength": 1, "pattern": r"^[\s\S]*\S[\s\
 SERVICE_TOOL_DEFINITIONS = [
     define_tool(
         "service_read",
-        "Read service-owned evidence, policy, work or conversation history in bounded chunks.",
+        "Read service evidence, policy, work or history. Text pages use Unicode characters. Continue with next_offset and the returned version as expected_version when available.",
         {
             "kind": NONEMPTY_STRING,
             "identity": {"type": "string"},
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1},
+            "expected_version": {"type": "string", "minLength": 1},
         },
         ["kind"],
     ),

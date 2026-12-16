@@ -1,5 +1,6 @@
 """A validated phase ends once, survives retry and treats knowledge changes as feedback."""
 
+import json
 import unittest
 from unittest.mock import patch
 
@@ -37,6 +38,104 @@ class PhaseOutputs(unittest.TestCase):
         self.assertEqual(agent.run(job),first)
         self.assertEqual(len(self.peer.models),2)
         self.assertEqual(self.peer.writes,[])
+
+    def test_retry_after_interrupted_draft_shows_changed_overview_to_planner(self):
+        self.models()
+        readme = self.project / 'README.md'
+        readme.write_text('Prior README excerpt')
+        service = self.start(model_profile='reply', maintenance={'job_attempts': 1})
+        service.pause('all')
+        store, job = self.active(service)
+        agent = service.runtime.maintenance.agent
+        execute = agent._execute
+
+        def interrupt(*args, stage, **kwargs):
+            if stage == 'reply':
+                raise TimeoutError('draft interrupted')
+            return execute(*args, stage=stage, **kwargs)
+
+        self.peer.proposals = [self.plan()]
+        with patch.object(agent, '_execute', interrupt), self.assertRaises(TimeoutError) as error:
+            agent.run(job)
+        store.ms.finish(job, error=error.exception)
+        self.assertIn('Prior README excerpt', str(self.peer.models[0]['messages']))
+        readme.write_text('Changed README excerpt')
+        self.peer.proposals = [self.plan(reply=False)]
+        service.retry_job(job['id'], request_id='retry-after-readme-change')
+        retry = store.ms.claim_job()
+        self.assertEqual(retry['id'], job['id'])
+        result = agent.run(retry)
+        self.assertEqual(agent.run(retry), result)
+        self.assertEqual([req['model'] for req in self.peer.models], ['planner', 'planner'])
+        messages = self.peer.models[-1]['messages']
+        updates = [json.loads(m['content'])['project_evidence_update'] for m in messages
+                   if m['role'] == 'user' and '"project_evidence_update"' in m['content']]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]['documents'][0]['excerpt'], 'Changed README excerpt')
+        self.assertTrue(any(m.get('name') == 'retry_attempt' for m in messages))
+        self.assertEqual(store.ms.finish(retry, result)['state'], 'completed')
+
+    def test_writer_sees_overview_change_during_drafting_without_code_read_instructions(self):
+        service, store, job, _ = self.setup_job()
+        readme = self.project / 'README.md'
+        readme.write_text('Old project description')
+        draft = {'communication': None}
+
+        def change_overview(request):
+            readme.write_text('New project description')
+            return draft
+
+        self.peer.proposals = [self.plan(), change_overview, draft, self.plan()]
+        service.runtime.maintenance.agent.run(job)
+        writers = [req for req in self.peer.models if req['model'] == 'writer']
+        update = self.writer_update(writers[1])
+        self.assertEqual(update['changed_files'], [])
+
+    def test_resumed_writer_gets_updated_evidence_without_code_read_instructions(self):
+        service, store, job, _ = self.setup_job()
+        agent = service.runtime.maintenance.agent
+        readme = self.project / 'README.md'
+        readme.write_text('Old project description')
+        draft = {'communication': None, 'evidence_paths': ['README.md']}
+        self.peer.proposals = [self.plan(), draft, self.plan(), draft]
+        agent.run(job)
+        readme.write_text('New project description')
+        agent.run(job)
+        self.assertEqual([req['model'] for req in self.peer.models],
+                         ['planner', 'writer', 'planner', 'writer'])
+        update = self.writer_update(self.peer.models[-1])
+        self.assertEqual([f['path'] for f in update['changed_files']], ['README.md'])
+
+    def writer_update(self, writer):
+        self.assertNotIn('service_read_code', [t['function']['name'] for t in writer['tools']])
+        update = next(json.loads(m['content']) for m in writer['messages']
+                      if m['role'] == 'user' and '"project_evidence_update"' in m['content'])
+        self.assertEqual(update['project_evidence_update']['documents'][0]['excerpt'],
+                         'New project description')
+        self.assertNotIn('Re-read', update['instruction'])
+        self.assertNotIn('evidence_paths', update['instruction'])
+        self.assertIn('Lead assessment', update['instruction'])
+        return update
+
+    def test_legacy_checkpoint_without_evidence_restarts_with_current_input_and_call_count(self):
+        service, store, job, _ = self.setup_job()
+        agent = service.runtime.maintenance.agent
+        readme = self.project / 'README.md'
+        readme.write_text('Obsolete overview')
+        self.peer.proposals = [self.plan(reply=False), self.plan(reply=False)]
+        agent.run(job)
+        checkpoints = store.ms.job_get(job['id'])['phase_checkpoints']
+        checkpoint = checkpoints['assessment']
+        checkpoint.pop('overview')
+        checkpoint.pop('evidence')
+        store.ms.prepare_job(job, phase_checkpoints=checkpoints)
+        readme.write_text('Current overview')
+        agent.run(job)
+        messages = str(self.peer.models[-1]['messages'])
+        self.assertNotIn('Obsolete overview', messages)
+        self.assertIn('Current overview', messages)
+        saved = store.ms.job_get(job['id'])['phase_outputs']['assessment']
+        self.assertEqual(saved['calls'], checkpoint['calls'] + 1)
 
     def test_assessment_and_reply_ledger_records_keep_service_role(self):
         service, store, job, _ = self.setup_job()
@@ -144,5 +243,9 @@ class PhaseOutputs(unittest.TestCase):
         self.assertEqual([r['model'] for r in self.peer.models],
                          ['planner','writer','planner','writer'])
         self.assertIn('changed_phases',str(self.peer.models[2]['messages']))
+        updates = [json.loads(m['content']) for m in self.peer.models[2]['messages']
+                   if m['role'] == 'user' and '"changed_files"' in m['content']]
+        self.assertEqual([f['path'] for f in updates[-1]['changed_files']], ['src/logic.py'])
+        self.assertIn('evidence_paths', updates[-1]['instruction'])
         self.assertEqual(result['reason'],'Current implementation assessed')
         self.assertEqual(self.peer.writes,[])

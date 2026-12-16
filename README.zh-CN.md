@@ -6,6 +6,8 @@
 
 模型提出动作，运行时执行对应工具，结果成为下一轮推理的依据。Task、Goal、Workflow 和 Agent Team 在同一个循环上组织不同形式的工作。
 
+长期维护 GitHub 仓库时，可参考[托管指南](docs/HOSTING.zh-CN.md)和[开发路线图](docs/ROADMAP.zh-CN.md)。
+
 ## 功能
 
 | 范围 | 能力 |

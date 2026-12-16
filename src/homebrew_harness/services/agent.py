@@ -23,6 +23,7 @@ from .phase_output import evidence_file, has_pr_snapshot
 from .maintenance_spec import number
 from .job_contracts import JobContract
 from .protocol import fingerprint
+from .record_pages import RecordPages
 
 from .model_work_tools import NAMES as WORK_TOOLS
 
@@ -65,6 +66,7 @@ class ServiceAgent:
         self.base_binding = self.binding
         self.skills = SkillLoader(Path(__file__).parent / "skills")
         self.job = None
+        self.record_pages = RecordPages()
         self.proposal = None
         self.stage = None
         self.assessment_plan = None
@@ -274,6 +276,14 @@ class ServiceAgent:
         contract.authorize(kind, identity)
         number(offset, "offset", 0, 2**63 - 1, integer=True)
         number(limit, "limit", 1, 16000, integer=True)
+
+        def page(raw, **metadata):
+            record = (self.job["id"], kind, identity)
+            data = self.record_pages.page(record, raw, offset, limit, expected_version)
+            return json.dumps({**metadata, **data}, ensure_ascii=False)
+
+        if expected_version is not None and kind in {"work_list", "history", "discussion_events"}:
+            raise ValueError("Directory pages use a cursor. Omit expected_version.")
         if kind == "quality_output":
             from .delivery.quality import read_output
 
@@ -283,47 +293,17 @@ class ServiceAgent:
             elif contract.kind == "discussion":
                 primary = self.store.get("changesets", self.job["input"]["own_pr"]["changeset_id"])
             return json.dumps(
-                read_output(primary, identity, offset, limit), ensure_ascii=False
+                read_output(primary, identity, offset, limit, expected_version), ensure_ascii=False
             )
         if kind == "evidence":
             record = self.store.get(kind, identity)
             if record.get("kind") == "published_source_reference":
-                text = record["text"]
-                return json.dumps(
-                    {
-                        "id": identity,
-                        "source_commit": record.get("source_commit"),
-                        "offset": offset,
-                        "length": len(text),
-                        "text": text[offset : offset + limit],
-                        "next_offset": (
-                            offset + limit if offset + limit < len(text) else None
-                        ),
-                    },
-                    ensure_ascii=False,
-                )
+                return page(record["text"], id=identity, source_commit=record.get("source_commit"))
         if kind == "project_context":
-            raw = json.dumps(self.project_context, ensure_ascii=False)
-            return json.dumps(
-                {
-                    "text": raw[offset : offset + limit],
-                    "length": len(raw),
-                    "next_offset": (
-                        offset + limit if offset + limit < len(raw) else None
-                    ),
-                }
-            )
+            return page(json.dumps(self.project_context, ensure_ascii=False))
         override = contract.override(kind, identity)
         if override is not None:
-            raw = json.dumps(override, ensure_ascii=False)
-            from .record_pages import RecordPages
-
-            if not hasattr(self, "record_pages"):
-                self.record_pages = RecordPages()
-            return json.dumps(
-                self.record_pages.page(raw, offset, limit, expected_version),
-                ensure_ascii=False,
-            )
+            return page(json.dumps(override, ensure_ascii=False))
         if (
             getattr(self.runtime, "maintenance", None)
             and self.runtime.maintenance.communication
@@ -332,17 +312,12 @@ class ServiceAgent:
             from .communication.store import SECTIONS
 
             if kind in SECTIONS:
-                return json.dumps(
-                    communication.read(kind, identity, offset, limit),
-                    ensure_ascii=False,
-                )
+                return page(json.dumps(communication.get(kind, identity), ensure_ascii=False), id=identity)
             if kind == "discussion_events":
                 return json.dumps(
                     contract.events(offset, limit),
                     ensure_ascii=False,
                 )
-        number(offset, "offset", 0, 2**63 - 1, integer=True)
-        number(limit, "limit", 1, 16000, integer=True)
         if kind == "health":
             value = self.runtime.operations.health_snapshot()
         elif kind == "policy":
@@ -390,15 +365,7 @@ class ServiceAgent:
             return json.dumps(contract.history(offset), ensure_ascii=False)
         else:
             raise ValueError("Unsupported service read kind.")
-        raw = json.dumps(value, ensure_ascii=False)
-        from .record_pages import RecordPages
-
-        if not hasattr(self, "record_pages"):
-            self.record_pages = RecordPages()
-        return json.dumps(
-            self.record_pages.page(raw, offset, limit, expected_version),
-            ensure_ascii=False,
-        )
+        return page(json.dumps(value, ensure_ascii=False))
 
     def code_root(self):
         if self.job and not JobContract(self.store, self.job).handler.code:
@@ -608,7 +575,7 @@ class ServiceAgent:
         self.phase_warning_at[self.phase_key] = threshold
 
     def complete_phase(self, calls, messages):
-        from .phase_output import overview_signature, versions
+        from .phase_output import evidence_update, overview_signature, versions
         from .project_context import build
 
         if len(calls) != 1 or calls[0].name != "service_propose":
@@ -692,29 +659,18 @@ class ServiceAgent:
             else None
         )
         observed = versions(root, basis, pr_snapshot=has_pr_snapshot(self.job))
-        changed = [
-            {"path": path, "previous": value, "current": observed[path]}
-            for path, value in basis.items()
-            if value != observed[path]
-        ]
-        if (
-            overview_signature(current) != overview_signature(self.project_context)
-            or changed
-        ):
+        update = evidence_update(
+            overview_signature(self.project_context), basis, current, observed,
+            drafting=self.stage == "reply",
+        )
+        if update:
             self.project_context = current
             self.code_evidence.update(observed)
             self.proposal = None
             messages.append(
                 {
                     "role": "user",
-                    "content": json.dumps(
-                        {
-                            "project_evidence_update": current,
-                            "changed_files": changed,
-                            "instruction": "These are current repository observations, not new user requirements. Re-read relevant files, ignore irrelevant evidence explicitly with evidence_paths, or revise your candidate; then submit a current final phase candidate.",
-                        },
-                        ensure_ascii=False,
-                    ),
+                    "content": json.dumps(update, ensure_ascii=False),
                 }
             )
             return False
@@ -871,7 +827,7 @@ class ServiceAgent:
             from .operations.audit import verify
 
             verify(self.runtime, primary)
-        from .phase_output import identity, valid
+        from .phase_output import evidence_update, identity, overview_signature, valid, versions
 
         self.phase_key = stage or ("combined" if kind == "discussion" else kind)
         self.used_phases.add(self.phase_key)
@@ -960,6 +916,28 @@ class ServiceAgent:
                 )
                 budget -= len(text)
             preview["source_previews"] = list(reversed(sources))
+            if stage != "reply":
+                from .communication.spec import open_questions
+
+                # Keep short replies alongside the questions they may answer.
+                projection = job["input"]["projection"]
+                if projection.get("questions"):
+                    preview["question_context"] = {
+                        "total": len(projection["questions"]),
+                        "instruction": (
+                            "Omit questions if unchanged. Providing questions replaces the entire list. "
+                            "First read the full projection.questions "
+                            'with service_read(kind="discussions", identity=job.target). '
+                            "Keep IDs, sources, maintainer and resolved questions."
+                        ),
+                    }
+                questions = open_questions(projection, "requester")
+                if questions:
+                    pending = [{"id": q["id"], "text": q["text"]} for q in questions]
+                    if len(json.dumps(pending, ensure_ascii=False)) <= budget:
+                        preview["open_requester_questions"] = pending
+                    else:
+                        preview["open_requester_question_count"] = len(questions)
         if project and kind not in {
             "review",
             "ci_triage",
@@ -1031,12 +1009,22 @@ class ServiceAgent:
             previous = saved_checkpoint.get("messages", [])
             if saved_checkpoint["signature"].get("evidence_paths") != self.phase_signature.get("evidence_paths"):
                 previous = []  # A legacy PR checkpoint cannot prove which snapshot was read.
+            if project is not None and "overview" not in saved_checkpoint:
+                previous = []  # Older checkpoints cannot identify stale project observations.
             if previous:
                 from homebrew_harness.storage.durable_runtime import repair_history
 
                 messages, _ = repair_history(copy.deepcopy(previous), [])
                 messages[0] = {"role": "system", "content": instruction}
+                evidence = saved_checkpoint.get("evidence", {})
+                self.code_evidence = versions(root, evidence, pr_snapshot=has_pr_snapshot(job))
+                update = evidence_update(
+                    saved_checkpoint.get("overview"), evidence, project, self.code_evidence,
+                    drafting=stage == "reply",
+                )
                 if saved_checkpoint.get("signature") != self.phase_signature:
+                    if update and "project_evidence_update" in update:
+                        preview.pop("project_context", None)  # Sent once in the evidence update below.
                     messages.append(
                         {
                             "role": "user",
@@ -1058,12 +1046,14 @@ class ServiceAgent:
                             "content": json.dumps(
                                 {
                                     "error": job.get("error_detail"),
-                                    "instruction": "This is a new explicitly admitted attempt. Preserve earlier tool facts and correct the failed response using the current contract.",
+                                    "instruction": "This is a new explicitly admitted attempt. Correct the failed response using current evidence and the current contract.",
                                 },
                                 ensure_ascii=False,
                             ),
                         }
                     )
+                if update:
+                    messages.append({"role": "user", "content": json.dumps(update, ensure_ascii=False)})
 
         # Restoring a checkpoint must not overwrite the current reassessment feedback.
         if self.phase_feedback:
@@ -1080,6 +1070,8 @@ class ServiceAgent:
             )
             checkpoints[self.phase_key] = {
                 "signature": self.phase_signature,
+                "overview": overview_signature(self.project_context),
+                "evidence": dict(self.code_evidence),
                 "messages": copy.deepcopy(messages),
                 "calls": self.phase_counts.get(self.phase_key, 0),
                 "attempt": job["attempts"],

@@ -88,6 +88,7 @@ class ReplyBriefFlow(unittest.TestCase):
         self.assertEqual(self.peer.writes,[])
 
     def test_drafting_gets_host_work_status_and_review_reuses_navigation(self):
+        from homebrew_harness.security.approval_review import ReviewConfig
         from homebrew_harness.services.approval_review import ServiceApprovalReview
         (self.project / "README.md").write_text("Public project description.")
         service, store, job = self.setup_round()
@@ -101,6 +102,8 @@ class ReplyBriefFlow(unittest.TestCase):
         controller = ServiceApprovalReview(service.runtime)
         self.addCleanup(controller.close)
         service.resume()
+        self.assertIsNone(controller.context(view))
+        controller.config = ReviewConfig(mode="auto_review", kinds=("communication_authority",))
         first = controller.context(view)
         self.assertIn('README.md', [entry['path'] for entry in first['evidence_navigation']])
         (self.project / "README.md").write_text("New repository observation.")

@@ -42,7 +42,11 @@ class QualityRecoveryTests(unittest.TestCase):
         self.assertFalse(first.get('change_request'))
         output = first['quality'][0]['outputs']['stderr']
         read = quality.read_output(first, output['id'], 0, 60)
-        rest = quality.read_output(first, output['id'], read['next_offset'], 16000)
+        rest = quality.read_output(first, output['id'], read['next_offset'], 16000,
+                                   expected_version=read['version'])
+        with self.assertRaisesRegex(ValueError, 'version'):
+            quality.read_output(first, output['id'], read['next_offset'], 16000,
+                                expected_version='different')
         self.assertIn('FAILED', read['text'] + rest['text'])
         historical = {**first, 'quality': [], 'validation_history': [
             {'candidate_commit': first['candidate']['commit'], 'quality': first['quality']}]}

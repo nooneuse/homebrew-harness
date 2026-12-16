@@ -1,12 +1,10 @@
 """Lead assessment and bounded drafting inside the existing discussion job."""
 
 import copy
-import re
 
 from homebrew_harness.services.protocol import fingerprint
 from homebrew_harness.services.phase_output import has_pr_snapshot, overview_signature, versions
 from .spec import validate_proposal, validate_plan, open_questions
-
 
 
 def assessment(store, job, raw, *, require_recipient=True):
@@ -95,33 +93,6 @@ def valid(record, project, binding, root, *, pr_snapshot=False):
                 and record.get("evidence", {}) == versions(root, record.get("evidence", {}), pr_snapshot=pr_snapshot))
 
 
-def acknowledgement(store, job):
-    events = job["input"].get("events", [])
-    if not events:
-        return False
-    for identity in events:
-        row = store.get("events", identity)
-        body = row.get("content", {}).get("body", "")
-        canonical = re.sub(r"[\s.!！。]+", "", body.casefold())
-        if row.get("object", {}).get("kind") != "comment" or canonical not in {
-            "thanks", "thankyou", "ok", "received", "谢谢", "感谢", "收到",
-        }:
-            return False
-    return True
-
-
-def same_projection(left, right):
-    for key in ("facts", "questions", "findings", "draft"):
-        before, after = copy.deepcopy(left.get(key)), copy.deepcopy(right.get(key))
-        if key == "questions":
-            for values in (before, after):
-                for question in values or []:
-                    question.setdefault("recipient", "requester")
-        if before != after:
-            return False
-    return True
-
-
 def run(agent, job, project, deadline):
     store = agent.store
     job = {**job, "discussion_prompts": agent.discussion_prompts}
@@ -136,33 +107,6 @@ def run(agent, job, project, deadline):
     ):
         plan = saved["plan"]
     else:
-        prior_id = job["input"].get("assessment_job_id")
-        prior = None
-        if prior_id:
-            try:
-                prior_job = store.job_get(prior_id)
-            except ValueError:
-                pass  # Optional cached history may have been retired.
-            else:
-                if (prior_job["kind"] == "discussion" and prior_job["target"] == job["target"]
-                        and not has_pr_snapshot(prior_job)):
-                    prior = prior_job.get("discussion_assessment")
-        if valid(prior, project, lead[0], root) and acknowledgement(store, job):
-            previous = prior["plan"]["proposal"]
-            same = (prior["signature"]["policy"] == sig["policy"]
-                    and prior["signature"].get("prompts") == sig["prompts"]
-                    and prior.get("epoch") == job["input"]["epoch"]
-                    and same_projection(previous, job["input"]["projection"]))
-            if same:
-                result = copy.deepcopy(previous)
-                result.pop("communication", None)
-                result.pop("repair", None)
-                result.update(next_step="operator" if open_questions(result, "maintainer") else "wait",
-                              reason="Confirmation received; waiting for substantive input or maintainer decision.",
-                              progress=True, requirements_changed=False)
-                record = {**prior, "signature": sig, "plan": {"proposal": result, "reply_required": False}}
-                store.prepare_job(job, discussion_assessment=record)
-                return result
         if lead[0].identity() == agent.binding.identity():
             result = agent._execute(job, project=project, deadline=deadline)
             project = agent.project_context
@@ -171,15 +115,13 @@ def run(agent, job, project, deadline):
             for question in raw.get("questions", []):
                 question.setdefault("recipient", "requester")
             plan = assessment(store, job, raw, require_recipient=False)
-            record = {"signature": sig, "plan": plan, "evidence": agent.code_evidence,
-                      "epoch": job["input"]["epoch"]}
+            record = {"signature": sig, "plan": plan, "evidence": agent.code_evidence}
             store.prepare_job(job, discussion_assessment=record)
             return result
         plan = agent._execute(job, project=project, stage="assessment", deadline=deadline, selected=lead)
         project = agent.project_context
         sig = signature(job, project, lead[0])
-        record = {"signature": sig, "plan": plan, "evidence": agent.code_evidence,
-                  "epoch": job["input"]["epoch"]}
+        record = {"signature": sig, "plan": plan, "evidence": agent.code_evidence}
         store.prepare_job(job, discussion_assessment=record)
     if not plan["reply_required"]:
         return plan["proposal"]

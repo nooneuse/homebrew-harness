@@ -166,11 +166,12 @@ class JobContracts(unittest.TestCase):
         from homebrew_harness.tools.catalog import SERVICE_TOOL_DEFINITIONS
 
         target = self.workspace / "source.txt"
-        target.write_text("first\nsecond\nthird\n")
+        target.write_text("第一行😀\nsecond\nthird\n")
         job = self.activate(self.service.converse("Discuss this repository."))
         self.agent.job = {**job, "kind": "triage"}
         with patch.object(self.agent, "code_root", return_value=self.workspace):
             first = json.loads(self.agent.read_code("source.txt", offset=0, limit=1))
+            self.assertEqual(first["next_offset"], len("第一行😀\n"))
             second = json.loads(
                 self.agent.read_code(
                     "source.txt",
@@ -194,6 +195,35 @@ class JobContracts(unittest.TestCase):
         )
         self.assertIn("character", tool["description"])
         self.assertIn("expected_version", tool["parameters"]["properties"])
+        prompt = self.agent.builtin_prompts["assessment"]
+        self.assertIn("Unicode character", prompt)
+        self.assertNotIn("offsets count source lines", prompt)
+
+    def test_service_read_versions_are_bound_to_the_job_and_record(self):
+        from homebrew_harness.tools.catalog import SERVICE_TOOL_DEFINITIONS, TOOL_SCHEMAS
+        from homebrew_harness.tools.dispatch import validate_arguments
+
+        work, contract = self.candidate_job()
+        first = self.read("work", work.id, limit=32)
+        args = dict(kind="work", identity=work.id, offset=first["next_offset"],
+                    expected_version=first["version"])
+        shown = self.agent.describe_tools(SERVICE_TOOL_DEFINITIONS)
+        schema = next(t["function"]["parameters"] for t in shown
+                      if t["function"]["name"] == "service_read")
+        validate_arguments(args, schema)
+        validate_arguments(args, TOOL_SCHEMAS["service_read"])
+        original = contract.input()["work_context"]
+        with self.store.db.write() as conn:
+            current = self.store.get("work", work.id, conn)
+            current["execution_context"].append("New instruction.")
+            self.store.put(conn, "work", current)
+        second = self.read(**args)
+        self.assertEqual(json.loads(first["text"] + second["text"]), original)
+        with self.assertRaisesRegex(ValueError, "version"):
+            self.read("policy", expected_version=first["version"])
+        self.agent.job = {**self.agent.job, "id": "another_job"}
+        with self.assertRaisesRegex(ValueError, "version"):
+            self.read(**args)
 
     def test_published_source_evidence_pages_text_without_nested_record_encoding(self):
         work, _ = self.candidate_job()
@@ -212,7 +242,8 @@ class JobContracts(unittest.TestCase):
             )
         first = self.read("evidence", "source_reference", offset=0, limit=20)
         second = self.read(
-            "evidence", "source_reference", offset=first["next_offset"], limit=16000
+            "evidence", "source_reference", offset=first["next_offset"], limit=16000,
+            expected_version=first["version"],
         )
         self.assertEqual(first["text"] + second["text"], text)
         self.assertEqual(first["source_commit"], "a" * 40)

@@ -41,6 +41,36 @@ def versions(root, paths, *, pr_snapshot=False):
     return values
 
 
+def evidence_update(overview, evidence, project, observed, *, drafting=False):
+    """Describe newer observations both during a phase and when resuming its history."""
+    changed = [
+        {"path": path, "previous": value, "current": observed[path]}
+        for path, value in evidence.items()
+        if value != observed[path]
+    ]
+    overview_changed = overview != overview_signature(project)
+    if not overview_changed and not changed:
+        return None
+    if drafting:
+        instruction = (
+            "Use the updated observations to revise the public reply. Preserve the Lead assessment "
+            "and submit only communication."
+        )
+    else:
+        instruction = (
+            "Re-read relevant changed files, exclude irrelevant evidence with evidence_paths, "
+            "and submit a current candidate."
+        )
+    return {
+        **({"project_evidence_update": project} if overview_changed else {}),
+        "changed_files": changed,
+        "instruction": (
+            "These repository observations supersede earlier evidence. User requirements are unchanged. "
+            + instruction
+        ),
+    }
+
+
 def identity(job, phase, binding, prompts, plan=None):
     return {
         "input": fingerprint(job["input"]), "phase": phase,

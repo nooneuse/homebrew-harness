@@ -164,6 +164,13 @@ class MaintenanceTests(unittest.TestCase):
         )
         self.assertIn("Do not publish external changes.", value["run_spec"]["prompt"])
         self.assertNotIn('Service development-to-delivery handoff:',value['run_spec']['prompt'])
+        development = next(r for r in self.peer.model_requests if any(
+            t["function"]["name"] == "submit_work_progress" for t in r.get("tools", [])
+        ))
+        reminder = next(m["content"] for m in development["messages"]
+                        if m.get("name") == "service_remaining_calls")
+        self.assertIn("3 model calls", reminder)
+        self.assertNotIn("service_propose", reminder)
         self.assertTrue(
             any(
                 "service_propose" in [t["function"]["name"] for t in r.get("tools", [])]

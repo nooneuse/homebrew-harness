@@ -55,7 +55,7 @@ class ToolSchemaIsolationTests(unittest.TestCase):
     def test_bash_command_is_not_an_artifact_profile(self):
         profile = SimpleNamespace(name="report", data=lambda: {"name": "report"})
         schema = self.parameters(self.pool(
-            bash_policy=SimpleNamespace(mode="container", outputs=[profile]),
+            bash_policy=SimpleNamespace(mode="container", outputs=[profile], preauthorized=False),
             artifacts=object(),
         ), "bash")
         Draft202012Validator(schema).validate(
