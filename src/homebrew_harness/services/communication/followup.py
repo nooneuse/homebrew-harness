@@ -177,6 +177,10 @@ def publication(store, conn, row, action):
                           publication_action=action["id"])
             if row["state"] != "paused":
                 request_analysis(row)
+    # Publication changes the round basis even when this is the first link
+    # to a PR that was already being assessed.
+    if row["state"] == "assessing":
+        request_analysis(row)
     store.put(conn, "discussions", row)
     store.supersede(conn, row)
 

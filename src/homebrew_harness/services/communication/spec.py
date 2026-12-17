@@ -317,8 +317,10 @@ def validate_proposal(raw, policy, *, projection=None):
                 "superseded",
             }:
                 raise boundary_error(ValueError, "communication_contract", "Invalid finding status.")
-    if raw.get("draft") is not None:
-        draft = raw["draft"]
+    draft = raw.get("draft")
+    if draft is None and raw["next_step"] == "develop":
+        draft = (projection or {}).get("draft")
+    if draft is not None:
         if not isinstance(draft, dict) or set(draft) - {
             "text",
             "scope",
@@ -330,7 +332,9 @@ def validate_proposal(raw, policy, *, projection=None):
         text(draft.get("acceptance"), "acceptance", 8000)
         if "out_of_scope" in draft:
             text(draft["out_of_scope"], "out_of_scope", 8000)
-        if draft.get("scope") is not None and draft["scope"] not in policy["scopes"]:
+        if draft.get("scope") is not None and (
+            not isinstance(draft["scope"], str) or draft["scope"] not in policy["scopes"]
+        ):
             raise boundary_error(ValueError, "communication_contract", "Draft must choose a host scope.")
     if "reply_brief" in raw:
         brief = raw["reply_brief"]
@@ -344,6 +348,9 @@ def validate_proposal(raw, policy, *, projection=None):
     external = open_questions(raw, "requester")
     if internal and not external and raw["next_step"] != "operator":
         raise boundary_error(ValueError, "communication_contract", "Only maintainer questions remain; use operator instead of public clarification.")
+    if raw["next_step"] == "develop" and not (draft and draft.get("scope")):
+        raise boundary_error(ValueError, "communication_contract",
+            "Development proposals require a draft with text, a host scope and acceptance criteria.")
     if raw.get("communication") is not None:
         plan = validate_plan(raw["communication"])
         validate_public_questions(plan, raw)

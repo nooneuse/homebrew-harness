@@ -370,7 +370,9 @@ class MaintenanceStore:
             fail(self, conn, job)
             return
         if job["kind"] == "discussion" and self.communication is not None:
-            row = self.communication.get("discussions", job["target"], conn)
+            row = self.communication.current_round_or_wake(conn, job)
+            if row is None:
+                return
             row.update(
                 state="blocked",
                 error=job.get("error", "model_job_failed"),
@@ -386,6 +388,8 @@ class MaintenanceStore:
                 "upgrade_assessment": "upgrade_plans",
             }[job["kind"]]
             row = self.get(kind, job["target"], conn)
+            if row["revision"] != job["revision"]:
+                return
             row.update(error=job["error"], revision=row["revision"] + 1)
             if kind == "audits":
                 row["state"] = "failed"
@@ -470,6 +474,10 @@ class MaintenanceStore:
                     and job.get("generation") == self.header["generation"]
                 ):
                     continue
+                if job["kind"] == "discussion" and self.communication is not None:
+                    if self.communication.current_round_or_wake(conn, job) is None:
+                        self.put(conn, "jobs", {**job, "state": "stale"})
+                        continue
                 if job["kind"] == "integration_assessment":
                     from .delivery.periodic import job_current
 
@@ -799,6 +807,9 @@ class MaintenanceStore:
                     current["unapplied_result"] = redact(result)
                 if current["state"] == "failed":
                     self.fail_target(conn, current)
+                elif current["kind"] == "discussion" and self.communication is not None:
+                    if self.communication.current_round_or_wake(conn, current) is None:
+                        current["state"] = "stale"
                 elif job["kind"] == "conversation":
                     message = self.get("messages", job["target"], conn)
                     message.update(
