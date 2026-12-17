@@ -326,19 +326,23 @@ class RoundRecovery(unittest.TestCase):
         self.assertEqual(self.peer.writes, [])
 
     def test_new_input_replaces_a_queued_retry_without_waiting_for_backoff(self):
-        _, store, job, _ = self.paused()
+        service, store, job, _ = self.paused()
         with patch("homebrew_harness.services.maintenance_store.backoff", return_value=3600):
             failed = store.ms.finish(job, error=ValueError("Transient failure."))
         self.assertEqual(failed["state"], "queued")
+        retry, = service.health()["communication"]["retrying"]["examples"]
+        self.assertEqual(retry["job_id"], job["id"])
+        self.assertEqual(retry["next_attempt"], failed["next_attempt"])
         row = self.comment(store, job)
         new = store.queue_round(row, force=True)
         self.assertEqual(store.ms.job_get(job["id"])["state"], "stale")
         self.assertEqual(store.ms.claim_job()["id"], new["id"])
         self.assertEqual(store.ms.finish(new, WAIT)["state"], "completed")
+        self.assertFalse(service.health()["communication"]["retrying"]["count"])
         self.assertIsNone(store.ms.claim_job())
 
     def test_claim_rechecks_the_basis_and_a_current_failure_still_blocks(self):
-        _, store, job, _ = self.paused()
+        service, store, job, _ = self.paused()
         with patch("homebrew_harness.services.maintenance_store.backoff", return_value=0):
             store.ms.finish(job, error=ValueError("Retry later."))
         row = self.comment(store, job)
@@ -349,6 +353,13 @@ class RoundRecovery(unittest.TestCase):
         current = store.ms.claim_job()
         store.ms.finish(current, error=TimeoutError())
         self.assertEqual(store.get("discussions", job["target"])["state"], "blocked")
+        health = service.health()
+        self.assertTrue(health["waiting_for_operator"])
+        issue = next(i for i in health["issues"] if i["code"] == "discussion_blocked")
+        self.assertEqual(issue["job_id"], current["id"])
+        self.assertEqual(issue["occurrences"], 1)
+        service.control_discussion(job["target"], "assess")
+        self.assertEqual(service.health()["communication"]["blocked"]["count"], 0)
 
     def test_pause_reopen_and_snapshot_change_survive_terminal_failure(self):
         service, store, job, _ = self.paused()

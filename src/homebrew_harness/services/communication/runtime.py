@@ -4,6 +4,7 @@ from homebrew_harness.runtime.limits import expired
 import threading
 import time
 from homebrew_harness.runtime.errors import error_info, error_message
+from homebrew_harness.runtime.runtime_state import RecoveryRequired
 from pathlib import Path
 
 from homebrew_harness.execution.execution_control import (
@@ -110,9 +111,10 @@ class CommunicationRuntime:
             " AND (json_extract(value,'$.next_poll')<=? OR"
             " (json_extract(value,'$.state')='ready_to_assess' AND coalesce(json_extract(value,'$.ready_after'),0)<=?))"
             if kind == "discussions"
-            else " AND json_extract(value,'$.state')='queued' AND coalesce(json_extract(value,'$.next_attempt'),0)<=?"
+            else " AND json_extract(value,'$.state')='queued' AND "
+                 "(coalesce(json_extract(value,'$.next_attempt'),0)<=? OR json_extract(value,'$.expires_at')<=?)"
         )
-        times = (now, now, now) if kind == "discussions" else (now,)
+        times = (now, now, now) if kind == "discussions" else (now, now)
         with self.ms.db.connection() as conn:
             rows = conn.execute(
                 "SELECT rowid,value FROM records WHERE section=? AND owner=?"
@@ -174,14 +176,12 @@ class CommunicationRuntime:
                         if self.stop.is_set():
                             return
                         self.fail(row, error)
+                if meta["state"] != "running":
+                    continue
                 for action in self.rows("communication_actions"):
                     if self.stop.is_set():
                         return
-                    if (
-                        action["state"] == "queued"
-                        and action.get("next_attempt", 0) <= time.time()
-                    ):
-                        self.execute(action)
+                    self.execute(action)
         except Exception as error:
             self.error = type(error).__name__
             self.runtime.report_failure("communication", error)
@@ -456,8 +456,8 @@ class CommunicationRuntime:
             self.leases.use("communication-publish"),
         ):
             row = self.store.get("discussions", action["discussion_id"])
-            if expired(action["expires_at"], time.time()):
-                self.renew_expired(action)
+            if expired(action["expires_at"], time.time()) or action["basis"] != self.store.basis(row):
+                self.store.check_publication(action)
                 return
             try:
                 self.freshness(row)
@@ -471,8 +471,11 @@ class CommunicationRuntime:
                         self.store.get("review_snapshots", row["review_id"]),
                         self.policy,
                     )
-                accepted = self.store.start(action)
-                result = self.adapter(row["subject"]).publish(
+                adapter = self.adapter(row["subject"])
+                accepted = self.store.check_publication(action, dispatch=True)
+                if accepted is None:
+                    return
+                result = adapter.publish(
                     {**accepted["plan"], "correlation": accepted["id"]}
                 )
                 try:
@@ -491,35 +494,13 @@ class CommunicationRuntime:
                             failed_state(error),
                             error=error,
                         )
-                else:
-                    with self.ms.db.write() as conn:
-                        self.runtime.store.guard(conn, self.runtime.header)
-                        current = self.store.get(
-                            "communication_actions", action["id"], conn
-                        )
-                        if current["state"] == "queued":
-                            from homebrew_harness.services.action_runtime import preflight_failure
-                            current = preflight_failure(current, error)
-                            failures = current["preflight_failures"]
-                            if failures >= 3:
-                                current["state"] = "failed"
-                                current["authorization"] = None
-                            self.store.put(conn, "communication_actions", current)
-
-    def renew_expired(self, action):
-        with self.ms.db.write() as conn:
-            self.runtime.store.guard(conn, self.runtime.header)
-            current = self.store.get("communication_actions", action["id"], conn)
-            if current["state"] != "queued":
-                return
-            current.update(
-                state="awaiting_approval",
-                authorization=None,
-                revision=current["revision"] + 1,
-            )
-            row = self.store.get("discussions", current["discussion_id"], conn)
-            self.store.put(conn, "communication_actions", current)
-            self.store.request_authority(conn, row, current)
+                elif isinstance(error, RecoveryRequired):
+                    raise
+                elif not self.stop.is_set():
+                    # The read deadline may have elapsed. Persist its outcome
+                    # independently so it cannot stop the communication loop.
+                    with cleanup_scope():
+                        self.store.check_publication(action, error)
 
     def reconcile(self, identity):
         with (
@@ -564,6 +545,8 @@ class CommunicationRuntime:
             )
             if action["basis"] != self.store.basis(row):
                 value["state"] = "superseded"
+            else:
+                value["finished_at"] = None
             self.store.put(conn, "communication_actions", value)
             if value["state"] == "awaiting_approval":
                 self.store.request_authority(conn, row, value)

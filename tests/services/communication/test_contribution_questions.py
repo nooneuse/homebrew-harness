@@ -1,6 +1,7 @@
 """Contributor invitations are public information, with independent work authority."""
 
 import unittest
+from unittest.mock import patch
 
 from homebrew_harness.services.communication.reasoning import public, reply
 from homebrew_harness.services.communication.spec import validate_proposal
@@ -80,6 +81,46 @@ class ContributionQuestions(unittest.TestCase):
         store.ms.finish(job, result)
         self.assertIn("discussion_information", {r.kind for r in service.requests()})
         self.assertEqual(self.peer.writes, [])
+
+    def test_obsolete_invitation_retires_the_pending_requirements_decision(self):
+        service, store, job = self.setup_round()
+        store.ms.finish(job, service.runtime.maintenance.agent.run(job))
+        requests = {r.kind: r for r in service.requests()}
+        approval = requests["communication_authority"]
+        requirements = requests["discussion_requirements"]
+        service.decide(approval, "approve")
+        worker = service.runtime.maintenance.communication
+        with patch.object(worker, "rows", return_value=[]), patch.dict(store.ms.policy, job_turns=8):
+            service.resume()
+            worker.execute(service.communication(approval.arguments["action_id"]))
+            self.assertEqual(service.discussion(job["target"])["state"], "ready_to_assess")
+            self.assertEqual(store.ms.get("decisions", requirements.ref.id)["state"], "stale")
+            self.assertEqual(store.ms.get("decisions", approval.ref.id)["state"], "approved")
+            self.assertFalse(service.requests())
+            health = service.health()
+            self.assertEqual(health["decisions"]["unavailable"], 0)
+            self.assertFalse(health["waiting_for_operator"])
+        self.assertFalse(self.peer.writes)
+
+    def test_answer_cancels_an_authorized_invitation_in_backoff(self):
+        service, store, job = self.setup_round("operator")
+        store.ms.finish(job, service.runtime.maintenance.agent.run(job))
+        requests = {r.kind: r for r in service.requests()}
+        approval = requests["communication_authority"]
+        service.decide(approval, "approve")
+        action_id = approval.arguments["action_id"]
+        worker = service.runtime.maintenance.communication
+        with patch.object(worker, "rows", return_value=[]):
+            service.resume()
+            store.check_publication(service.communication(action_id), TimeoutError())
+            self.assertEqual(service.health()["communication"]["retrying"]["count"], 1)
+            service.decide(requests["discussion_information"], "answer", text="Use the existing runner.")
+            action = service.communication(action_id)
+            self.assertEqual(action["state"], "superseded")
+            self.assertIsNone(action["authorization"])
+            self.assertEqual(store.ms.get("decisions", approval.ref.id)["state"], "approved")
+            self.assertEqual(service.health()["communication"]["retrying"]["count"], 0)
+        self.assertFalse(self.peer.writes)
 
     def test_drafter_cannot_invent_contribution_question(self):
         service, store, job = self.setup_round()
