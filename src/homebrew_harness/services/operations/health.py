@@ -6,9 +6,13 @@ import time
 
 
 def snapshot(runtime):
+    from ..communication.health import progress
+
     meta = runtime.store.get(runtime.id)
     now = time.time()
     counts = {}
+    maintenance = runtime.maintenance
+    communication = getattr(maintenance, "communication", None)
     with runtime.store.db.connection() as conn:
         for section in (
             "service_work",
@@ -27,6 +31,7 @@ def snapshot(runtime):
                     (section, "service:" + runtime.id),
                 )
             }
+        communication_progress = progress(conn, runtime.id, now, communication)
         sources = [
             {**json.loads(r[1]), "id": r[0]}
             for r in conn.execute(
@@ -52,7 +57,6 @@ def snapshot(runtime):
             ("service:" + runtime.id,))]
 
     free = shutil.disk_usage(runtime.store.root).free
-    maintenance = runtime.maintenance
     delivery = maintenance.delivery if maintenance else None
     from homebrew_harness.services.request_views import summary
     decisions = summary(maintenance) if maintenance else {"actionable": 0, "unavailable": 0, "unavailable_examples": [], "oldest_actionable": None}
@@ -99,9 +103,6 @@ def snapshot(runtime):
                     issues.append(
                         {"code": "model_connection_blocked", "target": model["profile"]}
                     )
-        communication = (
-            getattr(maintenance, "communication", None) if maintenance else None
-        )
         if (maintenance and maintenance.poll_finished.is_set() and not maintenance.stop.is_set()
                 and meta["state"] not in {"stopping", "stopped"} and "inbox:loop" not in active_faults):
             issues.append({"code": "source_poller_stopped", "target": runtime.id})
@@ -131,14 +132,12 @@ def snapshot(runtime):
     ].get("started", 0)
     if unknown:
         issues.append({"code": "delivery_inspection_required", "target": runtime.id})
-    communication_unknown = counts["service_communication_actions"].get(
-        "unknown", 0
-    ) + counts["service_communication_actions"].get("started", 0)
-    if communication_unknown:
-        issues.append(
-            {"code": "communication_inspection_required", "target": runtime.id}
-        )
-    unknown += communication_unknown
+    blocked = communication_progress["blocked"]
+    for item in blocked["examples"]:
+        code = {"unknown": "communication_inspection_required", "failed": "communication_failed",
+                "blocked": "discussion_blocked"}[item["state"]]
+        issues.append({"code": code, "target": item.get("action_id", item["discussion_id"]), **item})
+    unknown += counts["service_communication_actions"].get("unknown", 0)
     for key, fault in active_faults.items():
         issues.append({"code": "runtime_failed", "target": key,
                        "message": fault.get("error_detail"), "diagnostic_ref": {"query": "snapshot", "field": "runtime_failures", "key": key}})
@@ -158,6 +157,7 @@ def snapshot(runtime):
         "operations_phase": phase,
         "heartbeat_age_seconds": max(0, age),
         "counts": counts,
+        "communication": communication_progress,
         "disk_free_bytes": free,
         "pending_decision_age_seconds": max(0, now - pending) if pending else None,
         "unknown_actions": unknown,
@@ -171,7 +171,8 @@ def snapshot(runtime):
             for r in sources
         ],
         "issues": issues,
-        "waiting_for_operator": bool(native_pending or decisions["actionable"] or any(
+        "waiting_for_operator": bool(native_pending or decisions["actionable"] or blocked["count"]
+                                     or communication_progress["waiting_operator"]["count"] or any(
             row["state"] == "publication_attention" or row.get("error") == "delivery_action_denied"
             for row in delivery_blockers)),
         "decisions": decisions,

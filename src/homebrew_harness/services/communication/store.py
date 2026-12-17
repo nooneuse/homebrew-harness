@@ -466,6 +466,14 @@ class CommunicationStore:
                     },
                 )
 
+    def supersede_publication(self, conn, row, action):
+        action.update(state="superseded", authorization=None, error="discussion_changed",
+                      revision=action["revision"] + 1)
+        self.put(conn, "communication_actions", action)
+        if row["state"] == "awaiting_publication" and row.get("last_action") == action["id"]:
+            request_analysis(row)
+            self.put(conn, "discussions", row)
+
     def supersede(self, conn, row):
         for key, raw in conn.execute(
             "SELECT key,value FROM records WHERE section='service_communication_actions' AND owner=? AND json_extract(value,'$.discussion_id')=? AND json_extract(value,'$.state') IN ('queued','awaiting_approval')",
@@ -473,12 +481,7 @@ class CommunicationStore:
         ).fetchall():
             action = json.loads(raw)
             if action["basis"] != self.basis(row):
-                action.update(
-                    state="superseded",
-                    error="discussion_changed",
-                    revision=action["revision"] + 1,
-                )
-                self.put(conn, "communication_actions", action)
+                self.supersede_publication(conn, row, action)
         for key, raw in conn.execute(
             "SELECT key,value FROM records WHERE section='service_decisions' AND owner=? AND json_extract(value,'$.discussion_id')=? AND json_extract(value,'$.state')='pending'",
             ("service:" + self.id, row["id"]),
@@ -717,6 +720,8 @@ class CommunicationStore:
             findings = copy.deepcopy(row["projection"].get("findings"))
         if findings is not None:
             projection["findings"] = findings
+        if result.get("progress", True):
+            row["last_progress_at"] = time.time()
         row.update(
             projection=projection,
             assessed_input_revision=job["input"]["input_revision"],
@@ -1012,6 +1017,11 @@ class CommunicationStore:
             raise boundary_error(ValueError, "communication_contract", "Communication operation is disabled by host policy.")
         return self.validate_anchors(row, proposal, conn)
 
+    def own_reply_authorized(self, conn, row):
+        work = self.db._get(conn, "service_work", row["work_id"])
+        return bool(work and not work.get("pause_requested") and not work.get("cancel_requested")
+                    and self.ms.valid_authority(work))
+
     def plan(self, conn, row, proposal):
         from .followup import context
 
@@ -1051,9 +1061,7 @@ class CommunicationStore:
         if auto and proposal["intent"] == "review_feedback":
             auto = row["subject"].get("kind") == "change_request"
         if auto and proposal["intent"] == "own_pr_reply":
-            work = self.db._get(conn, "service_work", row["work_id"])
-            auto = (not work.get("pause_requested") and not work.get("cancel_requested")
-                    and self.ms.valid_authority(work))
+            auto = self.own_reply_authorized(conn, row)
         value = {
             "id": identity,
             "discussion_id": row["id"],
@@ -1072,6 +1080,8 @@ class CommunicationStore:
             "result": None,
             "created_at": time.time(),
         }
+        if auto:
+            value["queued_at"] = value["created_at"]
         self.put(conn, "communication_actions", value)
         if not auto:
             self.request_authority(conn, row, value)
@@ -1131,6 +1141,9 @@ class CommunicationStore:
             ):
                 raise boundary_error(ValueError, "communication_contract", "Publication plan changed.")
             self.validate_anchors(row, action["plan"], conn)
+            if choice == "approve":
+                action.update(queued_at=time.time(), next_attempt=0, preflight_failures=0,
+                              error=None, error_detail=None, error_info=None)
             action.update(
                 state="queued" if choice == "approve" else "denied",
                 authorization="operator:" + decision_id
@@ -1173,19 +1186,45 @@ class CommunicationStore:
             "request_id": decision_id,
         }
 
-    def start(self, action):
+    def publication_ready(self, conn, row, action):
+        """Check the same plan and authority before retry, renewal and dispatch."""
+        if action["basis"] != self.basis(row) or row["state"] == "paused":
+            self.supersede_publication(conn, row, action)
+            return False
+        if (not action.get("authorization") or expired(action["expires_at"], time.time())
+                or (action["authorization"] == "host_policy" and action["plan"]["intent"] == "own_pr_reply"
+                    and not self.own_reply_authorized(conn, row))):
+            action.update(state="awaiting_approval", authorization=None, revision=action["revision"] + 1)
+            self.put(conn, "communication_actions", action)
+            self.request_authority(conn, row, action)
+            return False
+        return True
+
+    def check_publication(self, action, error=None, *, dispatch=False):
+        """Apply the result of preflight only to the revision that was checked."""
+        from .followup import context
+        from .publication import read_failure
+
         with self.db.write() as conn:
             meta = self.runtime.store.guard(conn, self.runtime.header)
             if (
                 meta["state"] != "running"
                 or meta.get("operations_phase", "active") != "active"
             ):
-                raise boundary_error(ValueError, "communication_contract", "Service publication is paused.")
+                return None
             current = self.get("communication_actions", action["id"], conn)
+            if current["state"] != "queued" or current["revision"] != action["revision"]:
+                return None
             row = self.get("discussions", current["discussion_id"], conn)
-            if row["state"] == "paused" or current["basis"] != self.basis(row):
-                raise boundary_error(ValueError, "communication_contract", "Discussion publication became stale.")
-            self.validate_anchors(row, current["plan"], conn)
+            if not self.publication_ready(conn, row, current):
+                return None
+            if error is not None:
+                self.put(conn, "communication_actions", read_failure(current, error))
+                return None
+            if not dispatch:
+                return None
+            owned = context(self, row, conn) if current["plan"]["intent"] == "own_pr_reply" else None
+            self.validate_publication(conn, row, current["plan"], owned=owned)
             return self.put(
                 conn,
                 "communication_actions",
@@ -1193,6 +1232,9 @@ class CommunicationStore:
             )
 
     def finish_action(self, accepted, state, result=None, error=None):
+        from homebrew_harness.platforms.effects import EffectFailure
+        from .publication import read_failure, transient_read
+
         with self.db.write() as conn:
             self.runtime.store.guard(conn, self.runtime.header)
             current = self.get("communication_actions", accepted["id"], conn)
@@ -1211,11 +1253,19 @@ class CommunicationStore:
             if current["basis"] != self.basis(row):
                 value["applicability"] = "published_basis_stale"
                 self.put(conn, "communication_actions", value)
+            # The adapter can still be reading thread or correlation history
+            # after start_attempt. Only explicit non-execution permits retry.
+            if (state == "failed" and isinstance(error, EffectFailure)
+                    and error.outcome == "not_executed" and transient_read(error.__cause__)
+                    and self.publication_ready(conn, row, value)):
+                value = read_failure(value, error.__cause__)
+                self.put(conn, "communication_actions", value)
             if (
                 state == "confirmed"
                 and value["applicability"] != "published_basis_stale"
             ):
                 row["state"] = current.get("resume_state", "waiting_participant")
+                row["last_progress_at"] = value["finished_at"]
                 self.put(conn, "discussions", row)
             self.ms.changed(
                 conn,
@@ -1223,7 +1273,7 @@ class CommunicationStore:
                 detail={
                     "discussion_id": row["id"],
                     "action_id": value["id"],
-                    "state": state,
+                    "state": value["state"],
                 },
             )
             return value
@@ -1231,6 +1281,17 @@ class CommunicationStore:
     def recover(self):
         with self.db.write() as conn:
             self.runtime.store.guard(conn, self.runtime.header)
+            # A policy change while stopped can invalidate both an approval
+            # request and a queued retry before its timer is due.
+            for did, basis in conn.execute(
+                "SELECT json_extract(value,'$.discussion_id'),json_extract(value,'$.basis') FROM records "
+                "WHERE section='service_communication_actions' AND owner=? "
+                "AND json_extract(value,'$.state') IN ('queued','awaiting_approval')",
+                ("service:" + self.id,),
+            ).fetchall():
+                row = self.get("discussions", did, conn)
+                if basis != self.basis(row):
+                    self.supersede(conn, row)
             for (work_id,) in conn.execute(
                 "SELECT DISTINCT json_extract(value,'$.work_id') FROM records "
                 "WHERE section='service_decisions' AND owner=? AND json_extract(value,'$.kind')='discussion_requirements' "
@@ -1292,8 +1353,11 @@ class CommunicationStore:
                     revision=row["revision"] + 1,
                 )
             elif method == "communication_plan":
-                discussion = self.get("discussions", payload["id"], conn)
-                return self.plan(conn, discussion, payload["plan"])
+                action = self.plan(conn, row, payload["plan"])
+                if action["state"] in {"queued", "awaiting_approval"} and row.get("last_action") != action["id"]:
+                    row.update(last_action=action["id"], revision=row["revision"] + 1)
+                    self.put(conn, "discussions", row)
+                return action
             elif method == "communication_request_authority":
                 if row["state"] not in {
                     "awaiting_approval",

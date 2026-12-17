@@ -161,6 +161,20 @@ The Text UI accepts the same commands without the command prefix or Service ID. 
 
 ## Recovery and request pages
 
+### Recovering a public message
+
+When refreshing the discussion times out or the platform temporarily limits reads, the service keeps the authorized message queued. It waits 2, 4, 8 seconds and so on, up to 60 seconds between checks. Platform rate limits can extend the wait. A restart preserves the retry time. Each attempt refreshes the discussion and checks the current authorization again. A changed discussion supersedes the plan. Expired authorization requires a new decision, even during backoff.
+
+The platform adapter may need to read a thread or look for an existing receipt before sending. A transient failure there is eligible for retry only when the adapter confirms that no write was attempted. An uncertain write requires inspection. A permission failure or an invalid snapshot needs attention. After correcting the cause, use `service.request_communication_authority(action_id)` for a still-current message, or propose a corrected plan.
+
+### Reading communication health
+
+`service.health()["communication"]` groups queued work, automatic retries, waits for participants, waits for operators and blockers under `queued`, `retrying`, `waiting_participant`, `waiting_operator` and `blocked`. Each group has a count and up to ten examples with discussion IDs. A discussion can have both a poll retry and a pending message. Queue age runs from admission of the job or authorized message. Progress time records an assessment reporting progress or a confirmed current publication. Older records can lack that timestamp.
+
+Retry examples include the latest reason, occurrence count and next attempt. Retries and participant waits alone do not trigger an operator alert. For a blocker, look up the action or job ID in `issues` and check the suggested operation. For approvals, check `service.requests()` and the inbox, including expired requests.
+
+### Checking an uncertain write
+
 Definite platform rejection marks the action failed and allows a corrected plan. An uncertain write stays `unknown`: reconciliation can confirm it, while explicitly verified non-execution requires its current revision and creates a new authority request.
 
 ```python

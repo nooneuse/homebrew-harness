@@ -253,6 +253,24 @@ class OwnPRFollowup(unittest.TestCase):
             store.plan(conn, {**row, "work_id": None}, {
                 "kind": "post_comment", "intent": "own_pr_reply", "body": "An explanation."})
 
+    def test_own_reply_loses_automatic_authority_if_work_is_revoked_during_backoff(self):
+        service, store, work, _, row, _ = self.owned()
+        with store.db.write() as conn:
+            action = store.plan(conn, row, {
+                "kind": "post_comment", "intent": "own_pr_reply", "body": "An explanation."})
+        self.assertEqual(action["authorization"], "host_policy")
+        service.resume()
+        store.check_publication(action, TimeoutError())
+        retry = store.get("communication_actions", action["id"])
+        with store.db.write() as conn:
+            work = store.db._get(conn, "service_work", work["id"])
+            work["authority"]["revoked"] = True
+            store.db._put(conn, "service_work", work["id"], work)
+        self.assertIsNone(store.check_publication(retry, dispatch=True))
+        self.assertEqual(store.get("communication_actions", action["id"])["state"], "awaiting_approval")
+        self.assertTrue(any(r.arguments.get("action_id") == action["id"] for r in service.requests()))
+        self.assertFalse(self.peer.writes)
+
     def test_reply_uses_native_outbox_and_reconciles_lost_http_receipt(self):
         service, store, _, candidate, row, _ = self.owned()
         communication = service.runtime.maintenance.communication
