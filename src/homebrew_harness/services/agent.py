@@ -33,9 +33,14 @@ SERVICE_TOOLS = (
 )
 
 
+class JobYielded(Exception):
+    """A checkpointed attempt can continue in another execution."""
+
+
 class ServiceAgent:
-    def __init__(self, runtime, store, stop, *, model_profile=None):
+    def __init__(self, runtime, store, stop, *, model_profile=None, yield_requested=None):
         self.runtime, self.store, self.stop = runtime, store, stop
+        self.yield_requested = yield_requested
         settings = runtime.core.config.settings
         self.advisory_seen = {}
         environment = (
@@ -535,6 +540,7 @@ class ServiceAgent:
                 phase=self.phase_key,
             )
         self.phase_counts[self.phase_key] = count + 1
+        self.made_request = True
 
     def observe_calls(self, messages):
         import time
@@ -551,7 +557,7 @@ class ServiceAgent:
                 ),
                 (
                     "job_elapsed",
-                    time.time() - self.job.get("started_at", time.time()),
+                    self.job.get("active_seconds", 0) + time.time() - self.job.get("started_at", time.time()),
                     self.store.policy["job_warning_seconds"],
                     "seconds",
                 ),
@@ -747,9 +753,13 @@ class ServiceAgent:
         from .project_context import build
 
         self.job, self.stage, self.code_evidence = job, None, {}
+        self.made_request = False
         self.phase_counts, self.used_phases, self.phase_feedback = {}, set(), None
         self.phase_warning_at = {}
-        deadline = Deadline.after(self.store.policy["job_seconds"])
+        seconds = self.store.policy["job_seconds"]
+        deadline = Deadline.after(
+            None if seconds is None else max(0, seconds - job.get("active_seconds", 0))
+        )
         with control_scope(deadline=deadline, cancel_events=(self.stop,)):
             root = self.code_root() if JobContract(self.store, job).code_available else None
             context = build(root, self.runtime.spec.communication or {}) if root is not None else None
@@ -959,6 +969,9 @@ class ServiceAgent:
             from .communication.reasoning import public
 
             preview["lead_assessment"] = public(plan)
+        previous_failure = job.get("last_failure", {})
+        if previous_failure.get("attempts") != job["attempts"] - 1:
+            previous_failure = job
         messages = [
             {"role": "system", "content": instruction},
             {
@@ -977,14 +990,10 @@ class ServiceAgent:
                         },
                         "input": preview,
                         "previous_attempt": {
-                            key: job.get(key)
-                            for key in (
-                                "attempts",
-                                "error",
-                                "error_detail",
-                                "error_info",
-                                "unapplied_result",
-                            )
+                            "attempts": job["attempts"],
+                            **{key: previous_failure.get(key) for key in (
+                                "error", "error_detail", "error_info", "unapplied_result"
+                            )},
                         },
                         **(
                             {"project_context": project}
@@ -998,6 +1007,7 @@ class ServiceAgent:
                 ),
             },
         ]
+        saved_intent = None
         saved_checkpoint = (
             self.store.job_get(job["id"])
             .get("phase_checkpoints", {})
@@ -1024,6 +1034,10 @@ class ServiceAgent:
             if previous:
                 from homebrew_harness.storage.durable_runtime import repair_history
 
+                if same_window:
+                    saved_intent = saved_checkpoint.get("intent")
+                    self.phase_warning_at.update(saved_checkpoint.get("warning_at", {}))
+                    self.advisory_seen.update(saved_checkpoint.get("advisory_seen", {}))
                 messages, _ = repair_history(copy.deepcopy(previous), [])
                 messages[0] = {"role": "system", "content": instruction}
                 evidence = saved_checkpoint.get("evidence", {})
@@ -1055,7 +1069,7 @@ class ServiceAgent:
                             "name": "retry_attempt",
                             "content": json.dumps(
                                 {
-                                    "error": job.get("error_detail"),
+                                    "error": previous_failure.get("error_detail"),
                                     "instruction": "This is a new explicitly admitted attempt. Correct the failed response using current evidence and the current contract.",
                                 },
                                 ensure_ascii=False,
@@ -1086,10 +1100,21 @@ class ServiceAgent:
                 "attempt": job["attempts"],
                 "retry_generation": job.get("retry_generation", 0),
                 "intent": intent.to_dict() if intent else None,
+                "warning_at": dict(self.phase_warning_at),
+                "advisory_seen": dict(self.advisory_seen),
             }
             self.store.prepare_job(job, phase_checkpoints=checkpoints)
 
         from homebrew_harness.storage.durable_runtime import boundary_observer
+
+        yielded = False
+
+        def yield_after_checkpoint():
+            nonlocal yielded
+            # Each dispatch gets a request even if another job is waiting.
+            # An assessment and its draft can also share this boundary.
+            yielded = self.made_request and self.yield_requested()
+            return yielded
 
         components = LoopComponents(
             runtime_limits=self.runtime.core.config.settings.runtime_limits,
@@ -1100,6 +1125,7 @@ class ServiceAgent:
             service_control=self,
             completion_check=self.complete_phase,
             model_attempt_hook=self.model_attempt,
+            yield_after_checkpoint=yield_after_checkpoint if self.yield_requested else None,
             stop_event=self.stop,
             tool_allowlist=frozenset(
                 {"service_read", "service_propose", "load_skill", "compact"}
@@ -1130,7 +1156,10 @@ class ServiceAgent:
                 self.gateway, self.binding.model, directory, components
             ) as loop,
         ):
-            loop.components.compactor.intent.update(contract.task(), new_task=True)
+            if saved_intent:
+                loop.components.compactor.intent.restore(saved_intent)
+            else:
+                loop.components.compactor.intent.update(contract.task(), new_task=True)
             limit = self.store.policy["job_turns"]
             loop.run(
                 messages,
@@ -1141,6 +1170,8 @@ class ServiceAgent:
                 ),
                 active_request=contract.task(),
             )
+        if yielded:
+            raise JobYielded
         if self.proposal is None:
             raise ValueError("Service reasoning did not submit a structured proposal.")
         if kind in {"review", "ci_triage", "publication", "validation_plan"}:

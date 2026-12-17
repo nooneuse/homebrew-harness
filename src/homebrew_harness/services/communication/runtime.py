@@ -1,13 +1,16 @@
 """Event-driven discussion preparation and authorized outbox execution."""
 from homebrew_harness.runtime.limits import expired
 
+from contextlib import contextmanager
 import threading
 import time
+from weakref import WeakValueDictionary
 from homebrew_harness.runtime.errors import error_info, error_message
 from homebrew_harness.runtime.runtime_state import RecoveryRequired
 from pathlib import Path
 
 from homebrew_harness.execution.execution_control import (
+    check,
     control_scope,
     operation_deadline,
     cleanup_scope,
@@ -20,7 +23,7 @@ from homebrew_harness.services.sources import retry_after
 from .spec import open_projects
 from .store import CommunicationStore, SECTIONS
 from .snapshots import materialize, verify
-from homebrew_harness.runtime.runtime_control import ClosePending
+from homebrew_harness.runtime.runtime_control import ClosePending, WorkAccepted
 from homebrew_harness.services.resources import TestResources
 from .transitions import request_analysis, preparation_applies
 
@@ -43,18 +46,30 @@ class CommunicationRuntime:
         self.closed = set()
         self.leases = ExecutionLeases(runtime.store.root)
         self.tests = TestResources(self.leases, "communication-review")
-        self.observation_lock = ControlledRLock()
+        self.observation_locks = WeakValueDictionary()
         self.publication_lock = ControlledRLock()
+        # Each loop owns the cursor for its own section.
         self.cursors = {}
+        self.busy = set()
+        self.busy_lock = threading.Lock()
+        self.review_projects = {}
         try:
-            for scope, (adapter, _identity) in self.projects.items():
+            # Background observation and snapshot capture hold the adapter lock
+            # across many requests. Keep that traffic off the publishing transport.
+            self.review_projects = open_projects(
+                self.policy, environment, (runtime.store.root, runtime.spec.workspace)
+            )
+            for scope, (adapter, identity) in self.projects.items():
+                review, binding = self.review_projects[scope]
+                if (binding != identity or review.transport.credential_identity
+                        != adapter.transport.credential_identity):
+                    raise ValueError("Communication binding changed during startup.")
                 if set(self.policy["enabled_actions"]) - set(adapter.capabilities):
                     raise ValueError(
                         "Platform cannot perform enabled communication actions."
                     )
         except BaseException:
-            for adapter, _identity in self.projects.values():
-                adapter.close()
+            self.close_projects()
             self.leases.close()
             raise
         self.ms.communication = self.store
@@ -77,12 +92,13 @@ class CommunicationRuntime:
     def test_runner(self):
         return self.tests.runner
 
-    def adapter(self, subject):
+    def adapter(self, subject, *, review=False):
         ref = ObjectRef(**subject)
         if ref.scope() not in self.projects:
             raise ValueError("Discussion project is not configured.")
         self.ensure_actor(ref.scope())
-        return self.projects[ref.scope()][0]
+        projects = self.review_projects if review else self.projects
+        return projects[ref.scope()][0]
 
     def ensure_actor(self, scope):
         if scope not in self.projects:
@@ -132,11 +148,55 @@ class CommunicationRuntime:
             self.cursors[kind] = rows[-1][0]
         return [json.loads(row[1]) for row in rows]
 
+    @contextmanager
+    def reserve(self, discussion_id):
+        # Skip a busy discussion without making unrelated rows wait behind it.
+        with self.busy_lock:
+            available = discussion_id not in self.busy
+            if available:
+                self.busy.add(discussion_id)
+        try:
+            yield available
+        finally:
+            if available:
+                with self.busy_lock:
+                    self.busy.remove(discussion_id)
+
+    def publish_loop(self):
+        try:
+            while not self.stop.wait(0.05):
+                meta = self.runtime.store.get(self.runtime.id)
+                if meta["state"] != "running" or meta.get("operations_phase", "active") != "active":
+                    continue
+                for action in self.rows("communication_actions"):
+                    if self.stop.is_set():
+                        return
+                    with self.reserve(action["discussion_id"]) as available:
+                        if available:
+                            self.execute(action)
+        except Exception as error:
+            self.worker_failed(error)
+
+    def worker_failed(self, error):
+        self.stop.set()
+        self.error = type(error).__name__
+        # The review worker owns settlement and releases the lease only after
+        # cleanup is confirmed. Wake an active test even if the outbox failed.
+        self.tests.request_close()
+        self.runtime.report_failure("communication", error)
+
     def loop(self):
         self.started = True
+        publisher = None
         try:
             self.runtime.store.runtime_failure(self.runtime.header, "communication")
             self.store.recover()
+            try:
+                publisher = self.runtime.workers.start(
+                    self.publish_loop, name="service-outbox", track_operation=False
+                )
+            except WorkAccepted as accepted:
+                publisher = accepted.thread
             while not self.stop.wait(0.05):
                 try:
                     self.tests.settle()
@@ -156,37 +216,38 @@ class CommunicationRuntime:
                         return
                     if row.get("poll_budget_blocked"):
                         continue
-                    try:
-                        if row["next_poll"] <= time.time():
-                            self.poll(row)
-                        current = self.store.get("discussions", row["id"])
-                        if (
-                            current["subject"]["kind"] == "change_request"
-                            and not current.get("review_id")
-                            and current["state"] not in {"paused", "blocked"}
-                            and self.should_prepare_review(current)
-                        ):
-                            self.prepare_review(current)
-                        current = self.store.get("discussions", row["id"])
-                        if current["state"] == "ready_to_assess":
-                            self.store.queue_round(
-                                current, force=current.get("ready_after") == 0
-                            )
-                    except Exception as error:
-                        if self.stop.is_set():
-                            return
-                        self.fail(row, error)
-                if meta["state"] != "running":
-                    continue
-                for action in self.rows("communication_actions"):
-                    if self.stop.is_set():
-                        return
-                    self.execute(action)
+                    with self.reserve(row["id"]) as available:
+                        if available:
+                            self.process_discussion(row)
         except Exception as error:
-            self.error = type(error).__name__
-            self.runtime.report_failure("communication", error)
+            self.worker_failed(error)
         finally:
+            self.stop.set()
+            if publisher is not None:
+                publisher.join()
             self.finished.set()
+
+    def process_discussion(self, row):
+        try:
+            if row["next_poll"] <= time.time():
+                self.poll(row)
+            current = self.store.get("discussions", row["id"])
+            if (
+                current["subject"]["kind"] == "change_request"
+                and not current.get("review_id")
+                and current["state"] not in {"paused", "blocked"}
+                and self.should_prepare_review(current)
+            ):
+                self.prepare_review(current)
+            current = self.store.get("discussions", row["id"])
+            if current["state"] == "ready_to_assess":
+                self.store.queue_round(
+                    current, force=current.get("ready_after") == 0
+                )
+        except Exception as error:
+            if self.stop.is_set():
+                return
+            self.fail(row, error)
 
     def fail(self, row, error):
         with self.ms.db.write() as conn:
@@ -215,7 +276,7 @@ class CommunicationRuntime:
             deadline=operation_deadline(self.policy["prepare_seconds"]),
             cancel_events=(self.stop,),
         ):
-            self.freshness(row)
+            self.freshness(row, review=True)
         with self.ms.db.write() as conn:
             self.runtime.store.guard(conn, self.runtime.header)
             current = self.store.get("discussions", row["id"], conn)
@@ -327,7 +388,7 @@ class CommunicationRuntime:
                 options = {}
                 if record.get("explicit") and (record.get("basis") or {}).get("state") == "closed":
                     options["expected_closed_basis"] = record["basis"]
-                captured = self.adapter(row["subject"]).snapshot(row["subject"], self.policy, **options)
+                captured = self.adapter(row["subject"], review=True).snapshot(row["subject"], self.policy, **options)
                 snapshot = materialize(
                     self.runtime.store.root, row["subject"], captured, self.policy
                 )
@@ -394,6 +455,7 @@ class CommunicationRuntime:
         try:
             receipts = []
             for name in self.policy["required_tests"]:
+                check(cancel_events=(self.stop,))
                 runner._recipe(name)
                 if self.policy["mode"] == "remote" and not isinstance(
                     runner.backend, ContainerBackend
@@ -413,10 +475,16 @@ class CommunicationRuntime:
         finally:
             self.tests.settle()
 
-    def freshness(self, row):
-        with self.observation_lock:
+    def freshness(self, row, *, review=False):
+        # Manual reconciliation can also refresh a discussion outside the two
+        # background loops. Serialize its read and ingest with the same subject.
+        with self.busy_lock:
+            lock = self.observation_locks.get(row["id"])
+            if lock is None:
+                lock = self.observation_locks[row["id"]] = ControlledRLock()
+        with lock:
             through = self.store.get("discussions", row["id"])["seq"]
-            observed = self.adapter(row["subject"]).observe(row["subject"])
+            observed = self.adapter(row["subject"], review=review).observe(row["subject"])
             items = self.store.observed_events(
                 row["subject"],
                 observed["events"],
@@ -569,8 +637,12 @@ class CommunicationRuntime:
                 "A communication control still owns its platform connection."
             )
         self.publication_lock.release()
-        for scope, (adapter, _identity) in self.projects.items():
-            if scope not in self.closed:
-                adapter.close()
-                self.closed.add(scope)
+        self.close_projects()
         self.leases.close()
+
+    def close_projects(self):
+        for projects in (self.projects, self.review_projects):
+            for adapter, _identity in projects.values():
+                if id(adapter) not in self.closed:
+                    adapter.close()
+                    self.closed.add(id(adapter))

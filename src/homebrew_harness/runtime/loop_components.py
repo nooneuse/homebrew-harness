@@ -48,3 +48,4 @@ class LoopComponents:
 
     completion_check: object = None
     model_attempt_hook: object = None
+    yield_after_checkpoint: object = None

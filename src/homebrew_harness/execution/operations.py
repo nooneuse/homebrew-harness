@@ -37,29 +37,30 @@ def emit_output(stream, chunk):
         current[0]._output(current[1], stream, chunk)
 
 
+_AGENT_INPUT = object()
+
+
 def bind_agent_input():
     current = CURRENT.get()
     if current is None:
         return
     manager, identity = current
-    def accept(text):
-        with manager.lock:
-            manager.rows[identity].setdefault('agent_inputs', []).append(text)
-            manager._save(manager.rows[identity])
-        return False
-    manager._inputs[identity] = accept
     with manager.lock:
+        manager._inputs[identity] = _AGENT_INPUT
         manager.rows[identity]["accepts_input"] = True
         manager._save(manager.rows[identity])
 
 
-def apply_agent_inputs(messages, save):
+def apply_agent_inputs(messages, save, *, seal=False):
     current = CURRENT.get()
     if current is None:
         return
     manager, identity = current
     with manager.lock:
         row = manager.rows[identity]
+        if seal and manager._inputs.get(identity) is _AGENT_INPUT:
+            manager._inputs.pop(identity)
+            row["accepts_input"] = False
         accepted = list(row.get('agent_inputs', []))
         if not accepted:
             return
@@ -527,6 +528,12 @@ class Operations:
                     raise ValueError('Input request_id has different text.')
                 return copy.deepcopy(old)
             row['controls'][key] = {'id': identity, 'state': 'accepted', 'digest': digest}
+            # Agent input is a local queue. Persist the text and its receipt
+            # together under the same lock that seals a yielding execution.
+            if callback is _AGENT_INPUT:
+                row.setdefault('agent_inputs', []).append(value)
+                owner._save(row)
+                return copy.deepcopy(row['controls'][key])
             owner._save(row)
         def deliver():
             try:

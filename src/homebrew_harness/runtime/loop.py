@@ -430,6 +430,13 @@ def _agent_loop(
             if stopped:
                 return goal_controller.report("", stopped)
         save_boundary(messages, todo_manager, compactor.intent)
+        # The previous batch is closed and steering and compaction are durable.
+        if components.yield_after_checkpoint is not None and components.yield_after_checkpoint():
+            # Include input accepted since the last save before the execution settles.
+            apply_agent_inputs(
+                messages, lambda: save_boundary(messages, todo_manager, compactor.intent), seal=True
+            )
+            return ""
         assignment = (
             team_member.assignment
             if team_member

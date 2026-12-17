@@ -308,6 +308,52 @@ class CommunicationAcceptance(unittest.TestCase):
         )
         self.assertEqual(same["tests"][0]["run_id"], receipt["run_id"])
 
+    def test_outbox_failure_requests_test_close_before_waiting_for_cleanup(self):
+        started, closed, release = threading.Event(), threading.Event(), threading.Event()
+
+        class Runner:
+            def _recipe(self, name):
+                pass
+
+            def approve(self, name):
+                pass
+
+            def run(self, name):
+                started.set()
+                closed.wait(12)
+                return {"status": "cancelled", "source_stable": True}
+
+            def close(self):
+                closed.set()
+
+            def wait_closed(self, timeout):
+                return release.wait(10)
+
+        with patch("homebrew_harness.execution.test_runner.load_test_runner", return_value=Runner()):
+            self.peer.issue(pr=True)
+            service = self.start(required_tests=["fixture"])
+            worker = service.runtime.maintenance.communication
+            rows = worker.rows
+
+            def fail_outbox(kind):
+                if kind == "communication_actions":
+                    raise RuntimeError("Outbox failed")
+                return rows(kind)
+
+            try:
+                self.assertTrue(started.wait(10))
+                with patch.object(worker, "rows", fail_outbox):
+                    self.assertTrue(worker.stop.wait(5))
+                    self.assertTrue(closed.wait(3))
+                    self.assertTrue(worker.leases.held("communication-review"))
+                    release.set()
+                    self.assertTrue(worker.finished.wait(5))
+                self.assertEqual(worker.error, "RuntimeError")
+                self.assertFalse(worker.leases.held("communication-review"))
+            finally:
+                closed.set()
+                release.set()
+
     def test_pending_test_cleanup_retains_owner_and_service_close(self):
         released = threading.Event()
         waiting = threading.Event()
