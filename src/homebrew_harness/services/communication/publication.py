@@ -2,6 +2,7 @@
 
 import math
 import time
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -31,15 +32,20 @@ def retry_at(error, now):
             try:
                 when = now + float(value)
             except ValueError:
-                when = parsedate_to_datetime(value).timestamp()
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                when = date.timestamp()
             if math.isfinite(when):
                 until = max(until, when)
         except (ValueError, TypeError, OverflowError, OSError):
             pass
     if headers.get("x-ratelimit-remaining") == "0":
         try:
-            until = max(until, float(headers.get("x-ratelimit-reset", 0)))
-        except (ValueError, TypeError):
+            reset = float(headers.get("x-ratelimit-reset", 0))
+            if math.isfinite(reset):
+                until = max(until, reset)
+        except (ValueError, TypeError, OverflowError):
             pass
     return min(until, now + 86400)
 
@@ -50,7 +56,7 @@ def read_failure(action, error):
     value["last_preflight_at"] = now
     if transient_read(error):
         value["next_attempt"] = max(value["next_attempt"], retry_at(error, now))
-        value["state"] = "queued"
+        value.update(state="queued", finished_at=None)
     else:
         value.update(state="failed", authorization=None, next_attempt=0)
     return value

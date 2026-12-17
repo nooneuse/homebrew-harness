@@ -545,6 +545,8 @@ class CommunicationRuntime:
             )
             if action["basis"] != self.store.basis(row):
                 value["state"] = "superseded"
+            else:
+                value["finished_at"] = None
             self.store.put(conn, "communication_actions", value)
             if value["state"] == "awaiting_approval":
                 self.store.request_authority(conn, row, value)

@@ -482,12 +482,19 @@ class CommunicationStore:
             action = json.loads(raw)
             if action["basis"] != self.basis(row):
                 self.supersede_publication(conn, row, action)
-        for key, raw in conn.execute(
-            "SELECT key,value FROM records WHERE section='service_decisions' AND owner=? AND json_extract(value,'$.discussion_id')=? AND json_extract(value,'$.state')='pending'",
+        self.supersede_decisions(conn, row)
+
+    def supersede_decisions(self, conn, row):
+        # Retiring a publication can advance the epoch. Compare against the
+        # final basis, and leave already recorded answers and approvals intact.
+        basis = self.basis(row)
+        for (raw,) in conn.execute(
+            "SELECT value FROM records WHERE section='service_decisions' AND owner=? "
+            "AND json_extract(value,'$.discussion_id')=? AND json_extract(value,'$.state')='pending'",
             ("service:" + self.id, row["id"]),
         ).fetchall():
             decision = json.loads(raw)
-            if decision.get("basis") != self.basis(row):
+            if decision.get("basis") != basis:
                 decision.update(state="stale", revision=decision["revision"] + 1)
                 self.ms.put(conn, "decisions", decision)
 
@@ -1126,10 +1133,7 @@ class CommunicationStore:
                 raise boundary_error(ValueError, "communication_contract", "Discussion requires an operator answer.")
             answer = text(payload.get("text"), "operator answer", 8000)
             row["operator_note"] = answer
-            row["analysis_epoch"] += 1
-            row["revision"] += 1
-            row["state"] = "ready_to_assess"
-            row["ready_after"] = 0
+            request_analysis(row)
             request["state"] = "answered"
         elif request["kind"] == "communication_authority":
             if choice not in {"approve", "deny"} or "text" in payload:
@@ -1142,7 +1146,7 @@ class CommunicationStore:
                 raise boundary_error(ValueError, "communication_contract", "Publication plan changed.")
             self.validate_anchors(row, action["plan"], conn)
             if choice == "approve":
-                action.update(queued_at=time.time(), next_attempt=0, preflight_failures=0,
+                action.update(queued_at=time.time(), next_attempt=0, preflight_failures=0, finished_at=None,
                               error=None, error_detail=None, error_info=None)
             action.update(
                 state="queued" if choice == "approve" else "denied",
@@ -1175,6 +1179,8 @@ class CommunicationStore:
         request["revision"] += 1
         self.put(conn, "discussions", row)
         self.ms.put(conn, "decisions", request)
+        if request["kind"] == "discussion_information":
+            self.supersede(conn, row)
         self.ms.changed(
             conn,
             row["work_id"],
@@ -1190,11 +1196,13 @@ class CommunicationStore:
         """Check the same plan and authority before retry, renewal and dispatch."""
         if action["basis"] != self.basis(row) or row["state"] == "paused":
             self.supersede_publication(conn, row, action)
+            self.supersede_decisions(conn, row)
             return False
         if (not action.get("authorization") or expired(action["expires_at"], time.time())
                 or (action["authorization"] == "host_policy" and action["plan"]["intent"] == "own_pr_reply"
                     and not self.own_reply_authorized(conn, row))):
-            action.update(state="awaiting_approval", authorization=None, revision=action["revision"] + 1)
+            action.update(state="awaiting_approval", authorization=None, finished_at=None,
+                          revision=action["revision"] + 1)
             self.put(conn, "communication_actions", action)
             self.request_authority(conn, row, action)
             return False
@@ -1239,6 +1247,12 @@ class CommunicationStore:
             self.runtime.store.guard(conn, self.runtime.header)
             current = self.get("communication_actions", accepted["id"], conn)
             value = finish_attempt(current, accepted, state, result, error)
+            # A read inside the adapter may have failed before any write.
+            # Keep the attempt number as a fence against late receipts.
+            retry_read = (state == "failed" and isinstance(error, EffectFailure)
+                          and error.outcome == "not_executed" and transient_read(error.__cause__))
+            if state == "failed" and not retry_read:
+                value["authorization"] = None
             row = self.get("discussions", current["discussion_id"], conn)
             value["applicability"] = (
                 "unverified"
@@ -1253,11 +1267,7 @@ class CommunicationStore:
             if current["basis"] != self.basis(row):
                 value["applicability"] = "published_basis_stale"
                 self.put(conn, "communication_actions", value)
-            # The adapter can still be reading thread or correlation history
-            # after start_attempt. Only explicit non-execution permits retry.
-            if (state == "failed" and isinstance(error, EffectFailure)
-                    and error.outcome == "not_executed" and transient_read(error.__cause__)
-                    and self.publication_ready(conn, row, value)):
+            if retry_read and self.publication_ready(conn, row, value):
                 value = read_failure(value, error.__cause__)
                 self.put(conn, "communication_actions", value)
             if (
@@ -1372,6 +1382,7 @@ class CommunicationStore:
                 row.update(
                     state="awaiting_approval",
                     authorization=None,
+                    finished_at=None,
                     revision=row["revision"] + 1,
                 )
                 self.put(conn, "communication_actions", row)

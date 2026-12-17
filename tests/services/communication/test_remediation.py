@@ -448,6 +448,7 @@ class Publication(unittest.TestCase):
         self.peer.reject = 422
         service.decide(request, "approve")
         eventually(lambda: service.communication(plan["id"])["state"] == "failed", 15)
+        self.assertIsNone(service.communication(plan["id"])["authorization"])
         self.assertFalse(self.peer.writes)
         self.peer.reject = None
         corrected = service.plan_communication(
@@ -508,6 +509,7 @@ class Publication(unittest.TestCase):
         )
         self.assertEqual(first, again)
         self.assertEqual(first["state"], "awaiting_approval")
+        self.assertIsNone(first.get("finished_at"))
         self.assertFalse(self.peer.writes)
 
     def test_slow_inspection_does_not_hold_control_lock_and_keeps_close_pending(self):

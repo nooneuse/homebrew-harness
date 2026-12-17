@@ -1,13 +1,16 @@
 """Only proven pre-write failures can retain a communication authorization."""
 
+import os
 import time
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import httpx
 
+from homebrew_harness.platforms.effects import EffectFailure
 from homebrew_harness.platforms.http import RemoteFailure
-from homebrew_harness.services.communication.publication import read_failure
+from homebrew_harness.services.communication.publication import read_failure, retry_at
 from homebrew_harness.services.communication.runtime import CommunicationRuntime
 from tests.runtime.test_interaction import eventually
 from tests.services.communication import test_flow as fixture
@@ -15,6 +18,28 @@ from tests.services.communication import test_remediation
 
 
 QUESTION = {"kind": "post_comment", "intent": "clarify", "body": "Which behavior?"}
+
+
+class RetryHeaders(unittest.TestCase):
+    def test_non_finite_reset_preserves_other_retry_hints(self):
+        for reset in ("inf", "-inf", "NaN", "1e999"):
+            with self.subTest(reset=reset):
+                error = RemoteFailure(429, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset,
+                                            "Retry-After": "120"})
+                self.assertEqual(retry_at(error, 1000), 1120)
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires a configurable local timezone")
+    def test_http_dates_without_a_zone_use_utc_even_on_a_non_utc_host(self):
+        now = datetime(2026, 12, 17, tzinfo=timezone.utc).timestamp()
+        try:
+            with patch.dict(os.environ, TZ="UTC-8"):
+                time.tzset()
+                for date in ("Thu Dec 17 00:02:00 2026", "Thu, 17 Dec 2026 00:02:00 GMT",
+                             "Thu, 17 Dec 2026 08:02:00 +0800"):
+                    with self.subTest(date=date):
+                        self.assertEqual(retry_at(RemoteFailure(503, {"Retry-After": date}), now), now + 120)
+        finally:
+            time.tzset()
 
 
 class PublicationRecovery(unittest.TestCase):
@@ -32,6 +57,38 @@ class PublicationRecovery(unittest.TestCase):
         self.addCleanup(paused.stop)
         service.decide(request, "approve")
         return service, worker, service.communication(plan["id"])
+
+    def test_answer_retires_old_approval_and_allows_a_replacement_message(self):
+        self.peer.issue()
+        self.peer.proposals = [
+            {"next_step": "operator", "reason": "Which runner?", "alignment": "In scope.",
+             "questions": [{"id": "ci", "text": "Which runner?", "recipient": "maintainer",
+                            "status": "open", "sources": []}],
+             "communication": {**QUESTION, "intent": "followup", "body": "Looking into this."}},
+            {"next_step": "wait", "reason": "Runner identified.", "alignment": "In scope.",
+             "questions": [], "communication": {**QUESTION, "intent": "followup", "body": "Using the existing runner."}},
+        ]
+        service = self.start(maintenance={"job_attempts": 1})
+        did = self.discussion(service)
+        eventually(lambda: len(service.requests()) == 2, 10)
+        requests = {r.kind: r for r in service.requests()}
+        info = requests["discussion_information"]
+        old = requests["communication_authority"]
+        service.decide(info, "answer", text="Use the existing runner.")
+        store = service.runtime.maintenance.store
+        self.assertEqual(store.get("decisions", info.ref.id)["state"], "answered")
+        self.assertEqual(store.get("decisions", old.ref.id)["state"], "stale")
+        self.assertEqual(service.communication(old.arguments["action_id"])["state"], "superseded")
+        replacement, = eventually(lambda: service.requests(), 10)
+        self.assertEqual(replacement.kind, "communication_authority")
+        self.assertNotEqual(replacement.ref.id, old.ref.id)
+        self.assertEqual(replacement.arguments["candidate"]["body"], "Using the existing runner.")
+        self.assertEqual(service.health()["decisions"]["unavailable"], 0)
+        self.assertEqual(len(self.peer.models), 2)
+        self.assertFalse(self.peer.writes)
+        service.decide(replacement, "approve")
+        eventually(lambda: service.discussion(did)["state"] == "waiting_participant", 10)
+        self.assertEqual(len(self.peer.writes), 1)
 
     def test_three_timeouts_then_restart_sends_once_without_new_approval(self):
         self.peer.issue()
@@ -211,12 +268,15 @@ class PublicationRecovery(unittest.TestCase):
             worker.execute(action)
         retry = service.communication(action["id"])
         self.assertEqual(retry["state"], "queued")
+        self.assertEqual(retry["attempts"], 1)
+        self.assertIsNone(retry.get("finished_at"))
         self.assertEqual(retry["authorization"], action["authorization"])
         self.assertFalse(self.peer.writes)
         self.peer.drop = "comment"
         worker.execute(retry)
         unknown = service.communication(action["id"])
         self.assertEqual(unknown["state"], "unknown")
+        self.assertEqual(unknown["attempts"], 2)
         self.assertEqual(len(self.peer.writes), 1)
         self.assertFalse(CommunicationRuntime.rows(worker, "communication_actions"))
         health = service.health()
@@ -226,6 +286,41 @@ class PublicationRecovery(unittest.TestCase):
         service.inspect_communication(action["id"])
         self.assertEqual(len(self.peer.writes), 1)
         self.assertFalse(service.health()["waiting_for_operator"])
+
+    def test_old_receipt_cannot_settle_a_new_attempt_after_adapter_timeout(self):
+        service, worker, action = self.authorized()
+        store = worker.store
+        first = store.check_publication(action, dispatch=True)
+        error = EffectFailure("not_executed")
+        error.__cause__ = httpx.ReadTimeout("timeout")
+        retry = store.finish_action(first, "failed", error=error)
+        second = store.check_publication(retry, dispatch=True)
+        self.assertEqual(second["attempts"], first["attempts"] + 1)
+        self.assertEqual(second["generation"], first["generation"])
+        with self.assertRaisesRegex(ValueError, "attempt changed"):
+            store.finish_action(first, "confirmed", {"confirmed": True})
+        self.assertEqual(service.communication(action["id"])["state"], "started")
+        self.assertIsNone(second.get("finished_at"))
+        failed = store.finish_action(second, "failed", error=EffectFailure("rejected", status=422))
+        self.assertIsNone(failed["authorization"])
+        self.assertTrue(failed["finished_at"])
+        service.request_communication_authority(action["id"])
+        self.assertIsNone(service.communication(action["id"]).get("finished_at"))
+
+    def test_adapter_timeout_after_expiry_returns_to_approval_without_a_finish_time(self):
+        service, worker, action = self.authorized()
+        accepted = worker.store.check_publication(action, dispatch=True)
+        with worker.store.db.write() as conn:
+            worker.store.put(conn, "communication_actions", {**accepted, "expires_at": 1})
+        error = EffectFailure("not_executed")
+        error.__cause__ = TimeoutError()
+        pending = worker.store.finish_action(accepted, "failed", error=error)
+        self.assertEqual(pending["state"], "awaiting_approval")
+        self.assertIsNone(pending["authorization"])
+        self.assertIsNone(pending.get("finished_at"))
+        self.assertEqual(pending["attempts"], 1)
+        self.assertEqual(service.communication(action["id"]), pending)
+        self.assertFalse(self.peer.writes)
 
     def test_read_backoff_is_bounded_and_keeps_permission_failures_distinct(self):
         action = {"id": "action", "revision": 0, "state": "queued", "authorization": "host_policy"}

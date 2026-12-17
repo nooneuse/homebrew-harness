@@ -165,7 +165,11 @@ The Text UI accepts the same commands without the command prefix or Service ID. 
 
 When refreshing the discussion times out or the platform temporarily limits reads, the service keeps the authorized message queued. It waits 2, 4, 8 seconds and so on, up to 60 seconds between checks. Platform rate limits can extend the wait. A restart preserves the retry time. Each attempt refreshes the discussion and checks the current authorization again. A changed discussion supersedes the plan. Expired authorization requires a new decision, even during backoff.
 
+Answering an internal question starts a new assessment. The service retires outdated pending decisions and unsent messages for that discussion, including messages waiting to retry. A replacement message needs its own authorization. Completed decisions and uncertain writes remain on record.
+
 The platform adapter may need to read a thread or look for an existing receipt before sending. A transient failure there is eligible for retry only when the adapter confirms that no write was attempted. An uncertain write requires inspection. A permission failure or an invalid snapshot needs attention. After correcting the cause, use `service.request_communication_authority(action_id)` for a still-current message, or propose a corrected plan.
+
+The action's `attempts` counter advances when dispatch begins, even if a read fails before the write. It lets the service reject late receipts from earlier attempts. Check the confirmed receipt to verify publication. Returning to the queue or to approval clears `finished_at`. A terminal failure clears the active authorization.
 
 ### Reading communication health
 
