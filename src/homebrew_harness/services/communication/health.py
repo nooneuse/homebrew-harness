@@ -52,7 +52,9 @@ def progress(conn, service_id, now, communication):
         """SELECT d.key, json_extract(d.value,'$.state'), json_extract(d.value,'$.last_progress_at'),
                   json_extract(d.value,'$.poll_attempts'), json_extract(d.value,'$.retry_after'),
                   substr(coalesce(json_extract(d.value,'$.error_detail'),json_extract(d.value,'$.error')),1,500),
-                  j.key, json_extract(j.value,'$.created_at'), json_extract(j.value,'$.attempts'),
+                  j.key, coalesce(json_extract(j.value,'$.yielded_at'), json_extract(j.value,'$.created_at')),
+                  CASE WHEN json_extract(j.value,'$.yielded_at') IS NOT NULL THEN 0
+                       ELSE json_extract(j.value,'$.attempts') END,
                   json_extract(j.value,'$.next_attempt'), substr(json_extract(j.value,'$.error_detail'),1,500)
            FROM records d LEFT JOIN records j ON j.section='service_jobs_model' AND j.owner=d.owner
                 AND j.key=json_extract(d.value,'$.last_job')

@@ -39,6 +39,26 @@ class PhaseOutputs(unittest.TestCase):
         self.assertEqual(len(self.peer.models),2)
         self.assertEqual(self.peer.writes,[])
 
+    def test_waiting_conversation_can_run_between_assessment_and_draft(self):
+        from homebrew_harness.services.agent import JobYielded
+
+        service, store, job, _ = self.setup_job()
+        agent = service.runtime.maintenance.agent
+        other = service.converse("Check progress.")
+        with self.assertRaises(JobYielded):
+            agent.run(job)
+        store.ms.finish(job, yielded_seconds=1)
+        health = service.health()["communication"]
+        self.assertEqual(health["retrying"]["count"], 0)
+        self.assertEqual(health["queued"]["examples"][0]["job_id"], job["id"])
+        next_job = store.ms.claim_job()
+        self.assertEqual(next_job["id"], other["job_id"])
+        store.ms.finish(next_job, {"text": "In progress."})
+        resumed = store.ms.claim_job()
+        self.assertEqual(resumed["id"], job["id"])
+        store.ms.finish(resumed, agent.run(resumed))
+        self.assertEqual([r["model"] for r in self.peer.models], ["planner", "writer"])
+
     def test_retry_after_interrupted_draft_shows_changed_overview_to_planner(self):
         self.models()
         readme = self.project / 'README.md'

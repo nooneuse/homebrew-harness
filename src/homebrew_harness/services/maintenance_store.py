@@ -440,13 +440,52 @@ class MaintenanceStore:
                 },
             )
 
+    def _ready_jobs(self, conn, *, peek=False):
+        from homebrew_harness.runtime.limits import current_limits
+
+        # Only the oldest eligible message of each context can run. Rank before
+        # excluding this generation's running job so it still holds its place
+        # within that context. Keep large checkpoints out of the sort.
+        return conn.execute(
+            """
+            WITH ready AS (
+                SELECT j.rowid AS position,
+                       max(coalesce(json_extract(j.value,'$.yielded_at'),
+                                    json_extract(j.value,'$.created_at'),0),
+                           coalesce(json_extract(j.value,'$.next_attempt'),0)) AS queued,
+                       json_extract(j.value,'$.state')='running'
+                           AND json_extract(j.value,'$.generation') IS ? AS claimed,
+                       row_number() OVER (
+                           PARTITION BY m.key IS NULL,
+                               coalesce(json_extract(m.value,'$.context'),j.key)
+                           ORDER BY j.rowid
+                       ) AS ordinal
+                FROM records j LEFT JOIN records m
+                  ON m.section='service_messages' AND m.owner=j.owner
+                 AND json_extract(j.value,'$.kind')='conversation'
+                 AND m.key=json_extract(j.value,'$.target')
+                WHERE j.section='service_jobs_model' AND j.owner=?
+                  AND json_extract(j.value,'$.state') IN ('queued','running')
+                  AND coalesce(json_extract(j.value,'$.pause_requested'),0)=0
+                  AND coalesce(json_extract(j.value,'$.next_attempt'),0)<=?
+            )
+            SELECT CASE WHEN ? THEN NULL ELSE j.value END
+            FROM ready JOIN records j ON j.rowid=ready.position
+            WHERE ordinal=1 AND NOT claimed
+            ORDER BY queued,position LIMIT ?
+            """,
+            (self.header["generation"], "service:" + self.id, time.time(),
+             peek, 1 if peek else current_limits().service_job_batch),
+        ).fetchall()
+
+    def has_waiter(self):
+        with self.db.connection() as conn:
+            return bool(self._ready_jobs(conn, peek=True))
+
     def claim_job(self):
         with self.db.write() as conn:
             self.store.guard(conn, self.header)
-            rows = conn.execute(
-                "SELECT value FROM records WHERE section='service_jobs_model' AND owner=? AND json_extract(value,'$.state') IN ('queued','running') AND coalesce(json_extract(value,'$.pause_requested'),0)=0 AND coalesce(json_extract(value,'$.next_attempt'),0)<=? ORDER BY CASE json_extract(value,'$.kind') WHEN 'recovery_plan' THEN 0 WHEN 'conversation' THEN 1 ELSE 2 END,rowid LIMIT ?",
-                ("service:" + self.id, time.time(), __import__("homebrew_harness.runtime.limits",fromlist=["current_limits"]).current_limits().service_job_batch),
-            ).fetchall()
+            rows = self._ready_jobs(conn)
             for (raw,) in rows:
                 job = json.loads(raw)
                 if job["kind"] == "recovery_plan":
@@ -467,13 +506,6 @@ class MaintenanceStore:
                         job.update(state="stale")
                         self.db._put(conn, "service_jobs_model", job["id"], job)
                         continue
-                if job.get("next_attempt", 0) > time.time():
-                    continue
-                if (
-                    job["state"] == "running"
-                    and job.get("generation") == self.header["generation"]
-                ):
-                    continue
                 if job["kind"] == "discussion" and self.communication is not None:
                     if self.communication.current_round_or_wake(conn, job) is None:
                         self.put(conn, "jobs", {**job, "state": "stale"})
@@ -486,7 +518,8 @@ class MaintenanceStore:
                         self.db._put(conn, "service_jobs_model", job["id"], job)
                         continue
                 from homebrew_harness.runtime.limits import reached
-                if reached(job.get("attempt_limit", self.policy["job_attempts"]), job["attempts"]):
+                continuing = job.pop("yielded_at", None) is not None
+                if not continuing and reached(job.get("attempt_limit", self.policy["job_attempts"]), job["attempts"]):
                     job.update(state="failed", error="attempts_exhausted")
                     self.fail_target(conn, job)
                     self.db._put(conn, "service_jobs_model", job["id"], job)
@@ -494,7 +527,8 @@ class MaintenanceStore:
                 job.update(
                     state="running",
                     started_at=time.time(),
-                    attempts=job["attempts"] + 1,
+                    attempts=job["attempts"] + (0 if continuing else 1),
+                    active_seconds=job.get("active_seconds", 0) if continuing else 0,
                     generation=self.header["generation"],
                 )
                 self.db._put(conn, "service_jobs_model", job["id"], job)
@@ -753,7 +787,7 @@ class MaintenanceStore:
             current.update(values)
             self.put(conn, "jobs", current)
 
-    def finish(self, job, result=None, error=None):
+    def finish(self, job, result=None, error=None, *, yielded_seconds=None):
         with self.db.write() as conn:
             meta = self.store.guard(conn, self.header)
             current = self.db._get(conn, "service_jobs_model", job["id"])
@@ -762,6 +796,16 @@ class MaintenanceStore:
                 or current["generation"] != self.header["generation"]
             ):
                 raise ValueError("Job ownership changed.")
+            if yielded_seconds is not None:
+                current.update(
+                    state="paused" if current.get("pause_requested") else "queued",
+                    yielded_at=time.time(),
+                    yield_count=current.get("yield_count", 0) + 1,
+                    active_seconds=current.get("active_seconds", 0) + yielded_seconds,
+                    next_attempt=0,
+                )
+                self.put(conn, "jobs", current)
+                return current
             if current.get('pause_requested'):
                 current.update(state='paused',error='job_paused',next_attempt=0)
                 self.db._put(conn,'service_jobs_model',job['id'],current)

@@ -169,11 +169,13 @@ Answering an internal question starts a new assessment. The service retires outd
 
 The platform adapter may need to read a thread or look for an existing receipt before sending. A transient failure there is eligible for retry only when the adapter confirms that no write was attempted. An uncertain write requires inspection. A permission failure or an invalid snapshot needs attention. After correcting the cause, use `service.request_communication_authority(action_id)` for a still-current message, or propose a corrected plan.
 
+The service can send an authorized reply while it captures a PR snapshot or runs checks for a different discussion in the same repository. The service sends one message at a time. For each discussion, polling, review preparation and sending run in sequence. Each dispatch still checks fresh evidence and authorization and records the outcome.
+
 The action's `attempts` counter advances when dispatch begins, even if a read fails before the write. It lets the service reject late receipts from earlier attempts. Check the confirmed receipt to verify publication. Returning to the queue or to approval clears `finished_at`. A terminal failure clears the active authorization.
 
 ### Reading communication health
 
-`service.health()["communication"]` groups queued work, automatic retries, waits for participants, waits for operators and blockers under `queued`, `retrying`, `waiting_participant`, `waiting_operator` and `blocked`. Each group has a count and up to ten examples with discussion IDs. A discussion can have both a poll retry and a pending message. Queue age runs from admission of the job or authorized message. Progress time records an assessment reporting progress or a confirmed current publication. Older records can lack that timestamp.
+`service.health()["communication"]` groups queued work, automatic retries, waits for participants, waits for operators and blockers under `queued`, `retrying`, `waiting_participant`, `waiting_operator` and `blocked`. Each group has a count and up to ten examples with discussion IDs. A discussion can have both a poll retry and a pending message. Queue age runs from job admission, the most recent yield or message authorization. A job waiting after a yield appears under `queued`. Progress time records an assessment reporting progress or a confirmed current publication. Older records can lack that timestamp.
 
 Retry examples include the latest reason, occurrence count and next attempt. Retries and participant waits alone do not trigger an operator alert. For a blocker, look up the action or job ID in `issues` and check the suggested operation. For approvals, check `service.requests()` and the inbox, including expired requests.
 

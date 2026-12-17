@@ -1,6 +1,7 @@
 """Event-driven discussion preparation and authorized outbox execution."""
 from homebrew_harness.runtime.limits import expired
 
+from contextlib import contextmanager
 import threading
 import time
 from homebrew_harness.runtime.errors import error_info, error_message
@@ -20,7 +21,7 @@ from homebrew_harness.services.sources import retry_after
 from .spec import open_projects
 from .store import CommunicationStore, SECTIONS
 from .snapshots import materialize, verify
-from homebrew_harness.runtime.runtime_control import ClosePending
+from homebrew_harness.runtime.runtime_control import ClosePending, WorkAccepted
 from homebrew_harness.services.resources import TestResources
 from .transitions import request_analysis, preparation_applies
 
@@ -46,14 +47,26 @@ class CommunicationRuntime:
         self.observation_lock = ControlledRLock()
         self.publication_lock = ControlledRLock()
         self.cursors = {}
+        self.busy = set()
+        self.busy_lock = threading.Lock()
+        self.review_projects = {}
         try:
-            for scope, (adapter, _identity) in self.projects.items():
+            # Snapshot capture holds the adapter lock across many HTTP requests.
+            # A second transport keeps the publisher independent even on one repo.
+            self.review_projects = open_projects(
+                self.policy, environment, (runtime.store.root, runtime.spec.workspace)
+            )
+            for scope, (adapter, identity) in self.projects.items():
+                review, binding = self.review_projects[scope]
+                if (binding != identity or review.transport.credential_identity
+                        != adapter.transport.credential_identity):
+                    raise ValueError("Communication binding changed during startup.")
                 if set(self.policy["enabled_actions"]) - set(adapter.capabilities):
                     raise ValueError(
                         "Platform cannot perform enabled communication actions."
                     )
         except BaseException:
-            for adapter, _identity in self.projects.values():
+            for adapter, _identity in (*self.projects.values(), *self.review_projects.values()):
                 adapter.close()
             self.leases.close()
             raise
@@ -77,12 +90,13 @@ class CommunicationRuntime:
     def test_runner(self):
         return self.tests.runner
 
-    def adapter(self, subject):
+    def adapter(self, subject, *, review=False):
         ref = ObjectRef(**subject)
         if ref.scope() not in self.projects:
             raise ValueError("Discussion project is not configured.")
         self.ensure_actor(ref.scope())
-        return self.projects[ref.scope()][0]
+        projects = self.review_projects if review else self.projects
+        return projects[ref.scope()][0]
 
     def ensure_actor(self, scope):
         if scope not in self.projects:
@@ -132,11 +146,49 @@ class CommunicationRuntime:
             self.cursors[kind] = rows[-1][0]
         return [json.loads(row[1]) for row in rows]
 
+    @contextmanager
+    def reserve(self, discussion_id):
+        # Skip a busy discussion without making unrelated rows wait behind it.
+        with self.busy_lock:
+            available = discussion_id not in self.busy
+            if available:
+                self.busy.add(discussion_id)
+        try:
+            yield available
+        finally:
+            if available:
+                with self.busy_lock:
+                    self.busy.remove(discussion_id)
+
+    def publish_loop(self):
+        try:
+            while not self.stop.wait(0.05):
+                meta = self.runtime.store.get(self.runtime.id)
+                if meta["state"] != "running" or meta.get("operations_phase", "active") != "active":
+                    continue
+                for action in self.rows("communication_actions"):
+                    if self.stop.is_set():
+                        return
+                    with self.reserve(action["discussion_id"]) as available:
+                        if available:
+                            self.execute(action)
+        except Exception as error:
+            self.stop.set()
+            self.error = type(error).__name__
+            self.runtime.report_failure("communication", error)
+
     def loop(self):
         self.started = True
+        publisher = None
         try:
             self.runtime.store.runtime_failure(self.runtime.header, "communication")
             self.store.recover()
+            try:
+                publisher = self.runtime.workers.start(
+                    self.publish_loop, name="service-outbox", track_operation=False
+                )
+            except WorkAccepted as accepted:
+                publisher = accepted.thread
             while not self.stop.wait(0.05):
                 try:
                     self.tests.settle()
@@ -156,37 +208,39 @@ class CommunicationRuntime:
                         return
                     if row.get("poll_budget_blocked"):
                         continue
-                    try:
-                        if row["next_poll"] <= time.time():
-                            self.poll(row)
-                        current = self.store.get("discussions", row["id"])
-                        if (
-                            current["subject"]["kind"] == "change_request"
-                            and not current.get("review_id")
-                            and current["state"] not in {"paused", "blocked"}
-                            and self.should_prepare_review(current)
-                        ):
-                            self.prepare_review(current)
-                        current = self.store.get("discussions", row["id"])
-                        if current["state"] == "ready_to_assess":
-                            self.store.queue_round(
-                                current, force=current.get("ready_after") == 0
-                            )
-                    except Exception as error:
-                        if self.stop.is_set():
-                            return
-                        self.fail(row, error)
-                if meta["state"] != "running":
-                    continue
-                for action in self.rows("communication_actions"):
-                    if self.stop.is_set():
-                        return
-                    self.execute(action)
+                    with self.reserve(row["id"]) as available:
+                        if available:
+                            self.process_discussion(row)
         except Exception as error:
             self.error = type(error).__name__
             self.runtime.report_failure("communication", error)
         finally:
+            self.stop.set()
+            if publisher is not None:
+                publisher.join()
             self.finished.set()
+
+    def process_discussion(self, row):
+        try:
+            if row["next_poll"] <= time.time():
+                self.poll(row)
+            current = self.store.get("discussions", row["id"])
+            if (
+                current["subject"]["kind"] == "change_request"
+                and not current.get("review_id")
+                and current["state"] not in {"paused", "blocked"}
+                and self.should_prepare_review(current)
+            ):
+                self.prepare_review(current)
+            current = self.store.get("discussions", row["id"])
+            if current["state"] == "ready_to_assess":
+                self.store.queue_round(
+                    current, force=current.get("ready_after") == 0
+                )
+        except Exception as error:
+            if self.stop.is_set():
+                return
+            self.fail(row, error)
 
     def fail(self, row, error):
         with self.ms.db.write() as conn:
@@ -327,7 +381,7 @@ class CommunicationRuntime:
                 options = {}
                 if record.get("explicit") and (record.get("basis") or {}).get("state") == "closed":
                     options["expected_closed_basis"] = record["basis"]
-                captured = self.adapter(row["subject"]).snapshot(row["subject"], self.policy, **options)
+                captured = self.adapter(row["subject"], review=True).snapshot(row["subject"], self.policy, **options)
                 snapshot = materialize(
                     self.runtime.store.root, row["subject"], captured, self.policy
                 )
@@ -569,8 +623,9 @@ class CommunicationRuntime:
                 "A communication control still owns its platform connection."
             )
         self.publication_lock.release()
-        for scope, (adapter, _identity) in self.projects.items():
-            if scope not in self.closed:
-                adapter.close()
-                self.closed.add(scope)
+        for projects in (self.projects, self.review_projects):
+            for adapter, _identity in projects.values():
+                if id(adapter) not in self.closed:
+                    adapter.close()
+                    self.closed.add(id(adapter))
         self.leases.close()

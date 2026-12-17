@@ -36,6 +36,7 @@ class Peer:
         self.issues = []
         self.comments = []
         self.model_requests = []
+        self.model_response = None
         self.source_requests = []
         self.triage = {
             "disposition": "accept",
@@ -98,6 +99,9 @@ class Peer:
                 if outer.hold:
                     outer.hold.wait(10)
                 messages = body["messages"]
+                if outer.model_response:
+                    self.send(outer.model_response(messages))
+                    return
                 if any("host's independent approval reviewer" in str(m.get("content")) for m in messages if m["role"] == "system"):
                     outer.review_started.set()
                     if outer.review_hold:

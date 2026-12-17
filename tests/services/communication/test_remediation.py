@@ -190,7 +190,7 @@ class Remediation(unittest.TestCase):
     def test_late_preparation_cannot_restore_paused_discussion(self):
         service, did, c = self.pr()
         captured = c.store.get("discussions", did)
-        adapter = c.adapter(captured["subject"])
+        adapter = c.adapter(captured["subject"], review=True)
         original = adapter.snapshot
 
         def late(subject, policy):

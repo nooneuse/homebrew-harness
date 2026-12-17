@@ -113,6 +113,8 @@ service> exit
 
 Ordinary text discusses direction; `work submit` requests development and `work steer` amends active work. Requests keep their exact target/version, and approval commands decide. `exit` leaves a detached service running; `stop` closes it. A stopped service restarts with `service --cwd CONTROL_DIR start SERVICE_ID --detach`.
 
-The Service follows issues and PR versions, discusses unclear needs over multiple rounds, develops accepted scoped work, verifies candidates, opens PRs and follows CI/review feedback. It observes maintainer merges and verifies integration before completing delivery. The default `workspace_mode="shared"` runs one Work at a time. Set `workspace_mode="isolated"` and `max_concurrent_works` to run Works concurrently in separate workspaces.
+The Service follows issues and PR versions, discusses unclear needs over multiple rounds, develops accepted scoped work, verifies candidates, opens PRs and follows CI/review feedback. It observes maintainer merges and verifies integration before completing delivery.
+
+For a new unattended deployment, we recommend `workspace_mode="isolated"`. A Work waiting for input releases its execution slot, even with `max_concurrent_works=1`. Increase that setting for parallel development. The default `workspace_mode="shared"` continues to run one Work at a time.
 
 See [Services](SERVICES.md), [Communication](COMMUNICATION.md), [Delivery](DELIVERY.md) and [Operations](SERVICE_OPERATIONS.md). Workspace skills belong in `skills/NAME/SKILL.md`; keep names distinct from built-ins. Conflicting names are excluded rather than silently replacing a built-in.

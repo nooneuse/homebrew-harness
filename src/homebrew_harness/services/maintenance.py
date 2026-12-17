@@ -6,7 +6,7 @@ import time
 
 from homebrew_harness.execution.model_gateway import Deadline
 from homebrew_harness.execution.model_connections import read_environment
-from homebrew_harness.services.agent import ServiceAgent
+from homebrew_harness.services.agent import JobYielded, ServiceAgent
 from .maintenance_store import MaintenanceStore
 from .maintenance_spec import text
 from .protocol import fingerprint
@@ -57,7 +57,9 @@ class Maintenance:
                     spec["instance"],
                     source.connection_binding,
                 )
-            self.agent = ServiceAgent(runtime, self.store, self.stop)
+            self.agent = ServiceAgent(
+                runtime, self.store, self.stop, yield_requested=self.store.has_waiter
+            )
             if runtime.spec.communication:
                 from .communication.runtime import CommunicationRuntime
 
@@ -232,14 +234,18 @@ class Maintenance:
                         if job["kind"] in {"triage", "recovery_plan"}
                         else contract.primary().get("work_id")
                     )
-                    execution_id = self.runtime.work_executions.identity(
-                        work_id, job["id"] + ":" + str(job["attempts"])
-                    )
+                    request_id = job["id"] + ":" + str(job["attempts"])
+                    if job.get("yield_count"):
+                        request_id += ":" + str(job["yield_count"])
+                    execution_id = self.runtime.work_executions.identity(work_id, request_id)
                     self.store.prepare_job(
                         job, execution_id=execution_id, work_id=work_id
                     )
 
+                    yielded_seconds = None
+
                     def run_job():
+                        nonlocal yielded_seconds
                         from homebrew_harness.execution.operations import (
                             bind_agent_input,
                         )
@@ -255,21 +261,26 @@ class Maintenance:
                             raise ModelCancelled(
                                 "Service job paused before model launch."
                             )
-                        return self.agent.run(job)
+                        started = time.monotonic()
+                        try:
+                            return self.agent.run(job)
+                        except JobYielded:
+                            yielded_seconds = time.monotonic() - started
+                            return {"yielded": True}
 
                     result = self.runtime.work_executions.invoke(
                         work_id,
                         "service_job",
                         {"job_id": job["id"]},
                         run_job,
-                        request_id=job["id"] + ":" + str(job["attempts"]),
+                        request_id=request_id,
                         execution={"mode": "one_shot"},
                         read_only=True,
                     )
-                    if self.stop.is_set():
+                    if self.stop.is_set() and yielded_seconds is None:
                         raise RuntimeError("Service stopped during reasoning.")
                     with self.runtime.lock:
-                        self.store.finish(job, result)
+                        self.store.finish(job, result, yielded_seconds=yielded_seconds)
                 except Exception as error:
                     with self.runtime.lock:
                         self.store.finish(job, result=result, error=error)
