@@ -38,6 +38,15 @@ Guide users through configuration and review in conversation. Show recent delive
 
 **Check** that a first-time user can set up hosting, understand a blocker, answer a question and confirm that work resumed without knowing internal record types.
 
+## Repository Supervisor · A parallel track for phases 3 and 4
+
+The proposed Supervisor coordinates work across issues and PRs. The runtime owns permissions, resource limits, durable execution and receipts. Existing agents retain their specialist decisions. Ordinary authorized work must keep moving with supervision disabled.
+
+1. **S1 · Reliable observation.** S1.1 separates display samples from incident detection, preserves each recurrence and records diagnosis requests atomically. S1.2 provides paginated, versioned read-only views of blockers, recent changes, evidence and who is expected to act. Verify that a list longer than one page, a restart and a late result cannot lose or misattribute a blocker.
+2. **S2 · Shadow evaluation.** Replay recorded situations, then compare live suggestions with the existing policy and a simple grouping baseline. Keep suggestions, queues and budgets separate. A shadow run must leave scheduling, approvals and notifications unchanged. Aim for zero Supervisor calls over 24 hours without new evidence or a due check.
+3. **S3 · Delegate one decision at a time.** Start with opt-in diagnosis dispatch. Allow requests for internal diagnosis or a later check. Give each decision one owner and recheck current evidence and authority before acting. Switching back must avoid duplicate actions and missed alerts.
+4. **S4 · Long-running supervision.** Evaluate coordination across tasks, recovery planning and grouping questions for maintainers. Wake on material changes or scheduled checks and reconcile missed work locally. Retire an earlier policy only after demonstrating better outcomes over sustained runs. Preserve human control over project direction and expanded authority.
+
 ## Measuring progress
 
 Hold the repository, task set and authorization policy constant. Track the share completed without intervention, interventions per issue, total tokens per delivered PR, time stalled by failures and tool call failure rate. Separate external waits from failures, include retry and failure costs, and flag missing usage data.
