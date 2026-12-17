@@ -23,7 +23,9 @@ homebrew-harness service ops SERVICE_ID read OPERATION_ID --offset 0 --limit 400
 
 健康区分存活、执行就绪、等待操作者和进展事实，提供 worker 错误、来源采集位置、工作/请求/动作计数、心跳时龄、磁盘空间，以及未确定交付或工作区同步。健康查询不调用模型。
 
-异常保留身份和解决状态。可选诊断使用既有模型接入和 service-incident-triage Skill，产生解释及复验建议。模型文字不会授权恢复。
+沟通进度每组最多展示十条示例。健康页的 `issues` 包含全部当前沟通阻塞和无法读取原生请求的工作，故障巡检使用这份完整列表。同一问题持续期间保留故障 ID。巡检确认恢复后，再次发生会分配新 ID，原记录保留解决状态和诊断。
+
+自动诊断默认关闭。启用仓库维护和 `diagnose_incidents` 后，服务将故障记录与排队的诊断操作一同提交，重启后可继续执行。过期诊断的操作结果标记为 `state: stale`，不会提供当前诊断结论。诊断使用既有模型接入和 `service-incident-triage` Skill，产生解释及复验建议。模型文字不会授权恢复。
 
 操作使用 queued、running、completed、blocked 状态和稳定 request_id。准备操作的完成可能只表示已产生独立审查任务，需要继续查询对应 job/audit。列表提供摘要，长计划通过分页记录读取。
 

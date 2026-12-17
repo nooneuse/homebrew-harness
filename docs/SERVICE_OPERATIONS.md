@@ -46,7 +46,9 @@ homebrew-harness service ops SERVICE_ID read OPERATION_ID --offset 0 --limit 400
 
 Health separates service liveness, execution readiness, pending operator decisions and progress facts. It includes worker errors, source collection positions, work/request/action counts, heartbeat age, disk space and unresolved delivery or workspace synchronization. Ordinary approval waiting is visible as a waiting state. Health queries make no model calls.
 
-Incidents retain their identity and resolution. Optional incident diagnosis uses the existing model connection and `service-incident-triage` skill, producing an assessment and proposed verification. Model text grants no recovery authority.
+Communication progress displays up to ten examples per group. Health `issues` includes all current communication blockers and unavailable native request sources. Incident tracking uses this complete list. An open incident keeps its ID while the same problem persists. After observed recovery, a recurrence gets a new ID and the previous record retains its resolution and diagnosis.
+
+Automatic diagnosis is off by default. With repository maintenance and `diagnose_incidents` enabled, the service commits the incident and its queued diagnosis together. A restart can resume that operation. An obsolete diagnosis returns `state: stale` in the operation result instead of a current assessment. Diagnosis uses the existing model connection and `service-incident-triage` skill to suggest verification. Model text grants no recovery authority.
 
 Operations progress through queued, running, completed or blocked. Stable request IDs retain acceptance receipts. A completed preparation operation may reference an independent audit/model job; inspect that referenced job for its final result. Lists return summaries, and long plans use paginated record reads.
 

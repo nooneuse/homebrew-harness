@@ -14,6 +14,8 @@ def snapshot(runtime):
     maintenance = runtime.maintenance
     communication = getattr(maintenance, "communication", None)
     with runtime.store.db.connection() as conn:
+        # Counts, publication actions and discussions must describe one snapshot.
+        conn.execute("BEGIN")
         for section in (
             "service_work",
             "service_decisions",
@@ -31,7 +33,7 @@ def snapshot(runtime):
                     (section, "service:" + runtime.id),
                 )
             }
-        communication_progress = progress(conn, runtime.id, now, communication)
+        communication_progress, blockers = progress(conn, runtime.id, now, communication)
         sources = [
             {**json.loads(r[1]), "id": r[0]}
             for r in conn.execute(
@@ -67,7 +69,7 @@ def snapshot(runtime):
                          (r.get("expires_at") is None or r["expires_at"] > now)
                          for r in native)
     issues = [{"code": "native_requests_unavailable", "target": identity}
-              for identity in unavailable[:10]]
+              for identity in unavailable]
     for identity, raw in handoff_failures:
         failure = json.loads(raw)
         issues.append({"code": "handoff_failed", "target": identity,
@@ -133,7 +135,7 @@ def snapshot(runtime):
     if unknown:
         issues.append({"code": "delivery_inspection_required", "target": runtime.id})
     blocked = communication_progress["blocked"]
-    for item in blocked["examples"]:
+    for item in blockers:
         code = {"unknown": "communication_inspection_required", "failed": "communication_failed",
                 "blocked": "discussion_blocked"}[item["state"]]
         issues.append({"code": code, "target": item.get("action_id", item["discussion_id"]), **item})

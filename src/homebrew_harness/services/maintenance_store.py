@@ -509,12 +509,21 @@ class MaintenanceStore:
         with self.db.connection() as conn:
             return bool(self._ready_jobs(conn, peek=True))
 
+    def _incident_current(self, conn, job):
+        from .operations.incidents import current
+
+        target = self.get("incidents", job["target"], conn)
+        return target["revision"] == job["revision"] and current(target, job)
+
     def claim_job(self):
         with self.db.write() as conn:
             self.store.guard(conn, self.header)
             rows = self._ready_jobs(conn)
             for (raw,) in rows:
                 job = json.loads(raw)
+                if job["kind"] == "incident" and not self._incident_current(conn, job):
+                    self.put(conn, "jobs", {**job, "state": "stale"})
+                    continue
                 if job["kind"] == "recovery_plan":
                     from .job_contracts import work_context
                     work = self.db._get(conn, "service_work", job["target"])
@@ -829,6 +838,8 @@ class MaintenanceStore:
                 or current["generation"] != self.header["generation"]
             ):
                 raise ValueError("Job ownership changed.")
+            if current["kind"] == "incident" and not self._incident_current(conn, current):
+                return self.put(conn, "jobs", {**current, "state": "stale"})
             if (
                 current["kind"] == "triage" and error is None and yielded_seconds is None
                 and conn.execute(

@@ -10,7 +10,8 @@ from pathlib import Path
 from homebrew_harness.services.work_workspaces import workspace_in_use
 from homebrew_harness.execution.execution_control import control_scope, check, acquired
 from homebrew_harness.execution.model_gateway import Deadline
-from homebrew_harness.services.protocol import fingerprint, request_key
+from homebrew_harness.services.protocol import request_key
+from . import incidents
 from .health import snapshot
 
 
@@ -77,24 +78,27 @@ class Operations:
                 and meta.get("operations_phase") != "parked"
             ):
                 raise ValueError("Park service writers before this operation.")
-            return self.put(
-                conn,
-                {
-                    "id": identity,
-                    "kind": kind,
-                    "payload": payload,
-                    "state": "queued",
-                    "revision": 0,
-                    "created_at": time.time(),
-                    "deadline_at": None,
-                    "eligible_at": time.time(),
-                    "result": None,
-                    "error": None,
-                },
-            )
+            return self._queue(conn, identity, kind, payload)
 
         return self.store.command(
             self.runtime.header, "ops_" + kind, payload, request_id, accept
+        )
+
+    def _queue(self, conn, identity, kind, payload):
+        return self.put(
+            conn,
+            {
+                "id": identity,
+                "kind": kind,
+                "payload": payload,
+                "state": "queued",
+                "revision": 0,
+                "created_at": time.time(),
+                "deadline_at": None,
+                "eligible_at": time.time(),
+                "result": None,
+                "error": None,
+            },
         )
 
     def describe(self, row, *, listing=False):
@@ -226,48 +230,7 @@ class Operations:
         from .retention import refresh
 
         refresh(self)
-        diagnoses = []
-        with self.store.db.write() as conn:
-            self.store.guard(conn, self.runtime.header)
-            active = {
-                fingerprint([i["code"], i["target"]]): i for i in health["issues"]
-            }
-            prior = {
-                r[0]: json.loads(r[1])
-                for r in conn.execute(
-                    "SELECT key,value FROM records WHERE section='service_incidents' AND owner=? AND json_extract(value,'$.state')='open'",
-                    ("service:" + self.runtime.id,),
-                )
-            }
-            for key, issue in active.items():
-                identity = "incident_" + key[:32]
-                if identity not in prior:
-                    value = {
-                        "id": identity,
-                        "state": "open",
-                        "issue": issue,
-                        "created_at": time.time(),
-                        "service_id": self.runtime.id,
-                        "checkpoint": "service:" + self.runtime.id,
-                        "revision": 0,
-                    }
-                    self.store.db._put(conn, "service_incidents", identity, value)
-                    if self.spec["diagnose_incidents"] and self.runtime.maintenance:
-                        diagnoses.append(identity)
-                elif prior[identity]["issue"] != issue:
-                    value = {**prior[identity], "issue": issue, "updated_at": time.time(),
-                             "revision": prior[identity]["revision"] + 1}
-                    self.store.db._put(conn, "service_incidents", identity, value)
-            for key, value in prior.items():
-                if key[9:] not in {k[:32] for k in active}:
-                    value.update(
-                        state="resolved",
-                        resolved_at=time.time(),
-                        revision=value["revision"] + 1,
-                    )
-                    self.store.db._put(conn, "service_incidents", key, value)
-        for identity in diagnoses:
-            self.enqueue("diagnose", {"id": identity}, "diagnose:" + identity)
+        incidents.record(self, health["issues"])
 
     def park(self):
         if self.runtime.maintenance:
@@ -435,6 +398,8 @@ class Operations:
                 identity,
                 conn,
             )
+            if kind == "incident" and not incidents.current(target, row):
+                return {"state": "stale"}
             job = (
                 ms.job_get(job_id)
                 if job_id
@@ -444,6 +409,14 @@ class Operations:
             )
             if job["state"] == "completed":
                 return {"job_id": job["id"], "assessment": job["result"]}
+            if kind == "incident" and (
+                job["state"] == "stale"
+                or (job["state"] == "running"
+                    and job["generation"] == self.runtime.header["generation"])
+            ):
+                # The maintenance worker may already have reclaimed the job
+                # after restart. Leave its attempt and receipt intact.
+                return {"job_id": job["id"], "state": job["state"]}
             if ms.policy["job_attempts"] is not None and job["attempts"] >= ms.policy["job_attempts"]:
                 raise ValueError("Operations reasoning attempts exhausted.")
             job.update(
@@ -458,10 +431,14 @@ class Operations:
         actor = ServiceAgent(self.runtime, ms, self.stop)
         try:
             result = actor.run(job)
-            ms.finish(job, result)
+            finished = ms.finish(job, result)
+            if kind == "incident" and finished["state"] != "completed":
+                return {"job_id": job["id"], "state": finished["state"]}
             return {"job_id": job["id"], "assessment": result}
         except Exception as error:
-            ms.finish(job, error=error)
+            finished = ms.finish(job, error=error)
+            if kind == "incident" and finished["state"] == "stale":
+                return {"job_id": job["id"], "state": "stale"}
             raise
         finally:
             actor.close()
