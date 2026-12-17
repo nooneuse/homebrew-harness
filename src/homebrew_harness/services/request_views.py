@@ -65,6 +65,12 @@ def _project(maintenance, value, work_id):
             "candidate": value["candidate"],
         }
         question = value.get("reason", "")
+        if value["kind"] == "discussion_information":
+            from .communication.spec import open_questions
+
+            pending = open_questions(value["candidate"], "maintainer")
+            if pending:
+                question = "\n".join(q["text"] for q in pending)
     else:
         work = maintenance.runtime.store.work(value["work_id"], store.id)
         if value["kind"] in {"work_authority", "work_information"} and work_decisions_closed(work):

@@ -5,6 +5,7 @@ import json
 import time
 
 from homebrew_harness.services.protocol import fingerprint
+from .spec import open_questions
 from .transitions import request_analysis
 
 
@@ -109,7 +110,8 @@ def promote(store, candidate):
             if row["state"] == "paused" or row["subject"] != current.get("change_request"):
                 continue
             repair = row["repair"]
-            if (repair["basis"] != store.basis(row)
+            if (open_questions(row["projection"], "maintainer")
+                    or repair["basis"] != store.basis(row)
                     or repair["head"] != current["candidate"]["commit"]
                     or repair["requirements_revision"] != work["requirements_revision"]):
                 repair["state"] = "needs_reassessment"

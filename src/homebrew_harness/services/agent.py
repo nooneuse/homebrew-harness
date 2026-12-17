@@ -143,6 +143,7 @@ class ServiceAgent:
                 if stage != "reply":
                     function["description"] += (
                         " For develop, supply a draft with text, policy scope and acceptance or reuse a complete draft."
+                        " Open maintainer questions prevent develop and repair even alongside requester questions."
                     )
                 if stage != "assessment":
                     function["description"] += " For reply_thread, use a thread_id from this round's history."
