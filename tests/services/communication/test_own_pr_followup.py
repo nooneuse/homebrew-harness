@@ -121,6 +121,40 @@ class OwnPRFollowup(unittest.TestCase):
         self.assertFalse(followup.promote(store, repaired))
         self.assertFalse(any(r.kind == "discussion_requirements" for r in service.requests()))
 
+    def test_mixed_questions_block_repair_until_maintainer_decision_is_resolved(self):
+        service, store, work, candidate, row, _ = self.owned()
+        job, proposal = self.propose(store, row, self.feedback(store, row), finish=False)
+        proposal["questions"] = [
+            {"id": "test-pr", "recipient": "requester", "text": "Can you test the fix?"},
+            {"id": "zero", "recipient": "maintainer", "text": "Should zero mean unset?"},
+        ]
+        with self.assertRaisesRegex(ValueError, "zero"):
+            store.ms.finish(job, proposal)
+        self.assertNotIn("repair", store.get("discussions", row["id"]))
+        self.assertFalse(followup.promote(store, candidate))
+        self.assertEqual(service.store.work(work["id"]), work)
+        proposal["questions"][1]["status"] = "resolved"
+        store.ms.finish(job, proposal)
+        self.assertTrue(followup.promote(store, candidate))
+
+    def test_legacy_pending_repair_with_a_maintainer_question_is_reassessed(self):
+        service, store, work, candidate, row, _ = self.owned()
+        self.propose(store, row, self.feedback(store, row))
+        with store.db.write() as conn:
+            current = store.get("discussions", row["id"], conn)
+            current["projection"]["questions"] = [
+                {"id": "test-pr", "recipient": "requester", "text": "Can you test the fix?"},
+                {"id": "zero", "recipient": "maintainer", "text": "Should zero mean unset?"},
+            ]
+            store.put(conn, "discussions", current)
+        self.assertTrue(followup.promote(store, candidate))
+        current = store.get("discussions", row["id"])
+        self.assertEqual(current["repair"]["state"], "needs_reassessment")
+        self.assertEqual(current["state"], "ready_to_assess")
+        self.assertFalse(followup.promote(store, candidate))
+        self.assertEqual(store.ms.get("changesets", candidate["id"])["state"], "merge_ready")
+        self.assertEqual(service.store.work(work["id"]), work)
+
     def test_manual_repair_uses_existing_scoped_request(self):
         service, store, work, candidate, row, _ = self.owned(auto_repair=False)
         self.propose(store, row, self.feedback(store, row))

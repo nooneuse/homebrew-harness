@@ -10,7 +10,10 @@ from homebrew_harness.platforms.contracts import ObjectRef, SourceEvent, digest
 from homebrew_harness.services.protocol import request_key, fingerprint
 from homebrew_harness.services.maintenance_spec import text
 from homebrew_harness.services.action_runtime import start_attempt, finish_attempt
-from .spec import validate_plan, validate_proposal, open_questions, validate_public_questions
+from .spec import (
+    open_questions, validate_plan, validate_proposal, validate_public_questions,
+    validate_question_routing,
+)
 from .transitions import observation_event, mark_input, request_analysis
 
 SECTIONS = {
@@ -832,6 +835,8 @@ class CommunicationStore:
         self, conn, row, draft, category, *, automatic=False, origin="operator",
         grant_authority=False,
     ):
+        # A pending approval can predate the current proposal contract.
+        validate_question_routing(row["projection"], "develop")
         work = self.ms.get("work", row["work_id"], conn) if row["work_id"] else None
         if unavailable := self.amendment_closed(conn, work):
             if unavailable == "work_closed":
@@ -1302,15 +1307,27 @@ class CommunicationStore:
                 row = self.get("discussions", did, conn)
                 if basis != self.basis(row):
                     self.supersede(conn, row)
-            for (work_id,) in conn.execute(
-                "SELECT DISTINCT json_extract(value,'$.work_id') FROM records "
+            pending = conn.execute(
+                "SELECT DISTINCT json_extract(value,'$.work_id'), "
+                "json_extract(value,'$.discussion_id'), json_extract(value,'$.basis') FROM records "
                 "WHERE section='service_decisions' AND owner=? AND json_extract(value,'$.kind')='discussion_requirements' "
                 "AND json_extract(value,'$.state')='pending'",
                 ("service:" + self.id,),
-            ).fetchall():
-                work = self.db._get(conn, "service_work", work_id) if work_id else None
+            ).fetchall()
+            for work_id in {wid for wid, _, _ in pending if wid}:
+                work = self.db._get(conn, "service_work", work_id)
                 if work:
                     self.retire_requirements(conn, work)
+            # Reassess conflicting legacy requests once, retaining the original
+            # questions and draft. Leave settled grants and paused discussions alone.
+            for _, did, basis in pending:
+                row = self.db._get(conn, SECTIONS["discussions"], did)
+                if not row or row["service_id"] != self.id or row["state"] == "paused":
+                    continue
+                if open_questions(row["projection"], "maintainer") and basis == self.basis(row):
+                    request_analysis(row)
+                    self.put(conn, "discussions", row)
+                    self.supersede(conn, row)
             # Seed unfinished owned PRs even if publication preceded communication
             # discovery. Only the latest receipt for a subject may refresh its basis.
             seen = set()

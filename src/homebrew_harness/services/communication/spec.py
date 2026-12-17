@@ -344,10 +344,7 @@ def validate_proposal(raw, policy, *, projection=None):
         text(brief.get("next_step"), "reply brief next step", 1000)
         if "verification" in brief:
             text(brief["verification"], "reply brief verification", 1000)
-    internal = open_questions(raw, "maintainer")
-    external = open_questions(raw, "requester")
-    if internal and not external and raw["next_step"] != "operator":
-        raise boundary_error(ValueError, "communication_contract", "Only maintainer questions remain; use operator instead of public clarification.")
+    validate_question_routing(raw, raw["next_step"])
     if raw["next_step"] == "develop" and not (draft and draft.get("scope")):
         raise boundary_error(ValueError, "communication_contract",
             "Development proposals require a draft with text, a host scope and acceptance criteria.")
@@ -363,6 +360,27 @@ def open_questions(proposal, recipient):
     return [q for q in proposal.get("questions", [])
             if q.get("recipient", "requester") == recipient
             and q.get("status", "open") in {"open", "needs_explanation"}]
+
+
+def validate_question_routing(proposal, step):
+    internal = open_questions(proposal, "maintainer")
+    if not internal or step == "operator":
+        return
+    # Other mixed discussions can ask the requester and the operator in
+    # parallel. The two work paths skip the operator request entirely.
+    external = open_questions(proposal, "requester")
+    if external and step not in {"develop", "repair"}:
+        return
+    ids = ", ".join(q["id"] for q in internal[:3])
+    if len(internal) > 3:
+        ids += f" (+{len(internal) - 3} more)"
+    reason = "Unresolved maintainer questions" if external else "Only maintainer questions remain"
+    guidance = " Omit the repair field when switching to operator." if step == "repair" else ""
+    raise boundary_error(
+        ValueError, "communication_contract",
+        f"{reason} ({ids}). Use next_step=operator for the decision.{guidance} "
+        "If evidence resolves it, update the full questions list before proposing work.",
+    )
 
 
 def validate_public_questions(plan, projection):
