@@ -7,7 +7,7 @@ import time
 from homebrew_harness.execution.model_gateway import Deadline
 from homebrew_harness.execution.model_connections import read_environment
 from homebrew_harness.services.agent import JobYielded, ServiceAgent
-from .maintenance_store import MaintenanceStore
+from .maintenance_store import MaintenanceStore, archive_failure
 from .maintenance_spec import text
 from .protocol import fingerprint
 from .sources import RepositorySource, retry_after
@@ -348,28 +348,51 @@ class Maintenance:
                     job["execution_id"], payload["text"], request_id, trusted_host=True
                 )
 
+            cancel_execution = None
+
             def apply(conn):
+                nonlocal cancel_execution
                 current = self.store.get("jobs", job["id"], conn)
+                conversation = current["kind"] == "conversation"
+                if operation != "resume" and current["state"] == "running" and current.get("execution_id"):
+                    cancel_execution = current.get("work_id"), current["execution_id"]
                 if operation == "resume":
                     if current["state"] not in {"paused", "failed", "queued"}:
                         raise ValueError("Resume a settled job.")
+                    archive_failure(current)
                     current.update(
                         state="queued",
                         pause_requested=False,
+                        paused_by_service=False,
                         next_attempt=0,
-                        error=None,
+                    )
+                elif conversation and current["state"] not in {"queued", "running", "paused"}:
+                    raise ValueError("Pause or stop an unfinished conversation.")
+                elif conversation and operation == "stop":
+                    archive_failure(current)
+                    current.update(
+                        state="stopped", pause_requested=True, paused_by_service=False,
+                        stopped_at=time.time(), next_attempt=0,
                     )
                 else:
-                    current.update(pause_requested=True)
+                    current.update(pause_requested=True, paused_by_service=False)
+                    if conversation and current["state"] == "queued":
+                        current["state"] = "paused"
+                if conversation and current["state"] in {"queued", "paused", "stopped"}:
+                    self.store.message_state(conn, current, current["state"])
                 self.store.put(conn, "jobs", current)
                 return {"id": job["id"], "accepted": True, "operation": operation}
 
             result = self.runtime.store.command(
                 self.runtime.header, method, payload, request_id, apply
             )
-            if operation in {"pause", "stop"} and job.get("execution_id"):
-                manager = self.runtime.work_executions.manager(job.get("work_id"))
-                manager.stop(job["execution_id"], request_id=request_id)
+            if cancel_execution:
+                work_id, execution_id = cancel_execution
+                manager = self.runtime.work_executions.manager(work_id)
+                # The durable intent also covers a launch not yet registered.
+                with manager.lock:
+                    if execution_id in manager.rows:
+                        manager.stop(execution_id, request_id=request_id)
             return result
         if method == "work_recovery_plan":
             work = self.runtime.store.work(payload["id"], self.runtime.id)

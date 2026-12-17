@@ -298,9 +298,15 @@ By default, approving a `discussion_requirements` request still requires a separ
 
 Repository polling records issue/PR identities and issue-comment versions, with durable page positions, overlap and deduplication. A poll observes available versions; it cannot reconstruct an edit or deletion that disappeared between polls. Source failures retain their cursor and show retry state. Unchanged polling makes no model calls.
 
-Maintenance jobs share one model worker. Eligible jobs run in queue order across job kinds. When another job is waiting, the worker saves the complete tool batch and any accepted operator input before the next model request, then moves the current job behind the waiting jobs. Eligible messages in one conversation keep their order. A lone job continues without a scheduling round trip. An in-flight request or tool must still return or time out.
+Maintenance jobs share one model worker. Eligible jobs run in queue order across job kinds. When another job is waiting, the worker saves the complete tool batch and any accepted operator input before the next model request, then moves the current job behind the waiting jobs. A lone job continues without a scheduling round trip. An in-flight request or tool must still return or time out.
+
+Messages in the same conversation wait behind an earlier message even during retry backoff or a pause. Other conversations can proceed. Use `resume` to continue a paused message or `stop` to end it permanently. A stopped message remains in the history as `stopped` and releases the next message.
+
+Pausing a Work before a Run starts also holds ordinary triage, including a result that arrives after the pause. This keeps the Work state stable while a recovery plan takes multiple turns. A Run suspended by changed requirements can still receive an updated assessment.
 
 A job that yields returns to `queued` with `yielded_at` and an incremented `yield_count`. It resumes from its checkpoint in a new execution, even after a service restart. Its `attempts` count and any configured per-phase `job_turns` budget carry over. Time spent running counts toward `job_seconds`. Time waiting in the queue does not.
+
+When a retry starts, the job keeps the previous diagnostic in `last_failure` for troubleshooting and model feedback. A later yield or success no longer shows that failure as a current error.
 
 Triage uses three packaged skills: requirement-triage, maintenance-planning and maintenance-reporting. Their bodies load on demand. Service reasoning can read service records and visible project files, and submit candidates; it cannot execute Bash, approve requests or publish changes. Plans and scopes are validated by the host.
 

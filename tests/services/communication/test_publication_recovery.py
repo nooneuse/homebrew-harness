@@ -49,6 +49,34 @@ class PublicationRecovery(unittest.TestCase):
     discussion = fixture.CommunicationFlow.discussion
     action = test_remediation.Publication.action
 
+    def test_slow_pr_observation_cannot_block_independent_issue_preflight(self):
+        from homebrew_harness.platforms.github.communication import GithubCommunication
+
+        service, _, plan, request = self.action()
+        entered, release = threading.Event(), threading.Event()
+        details = GithubCommunication.details
+
+        def slow(adapter, subject):
+            if subject["number"] == 2 and not entered.is_set():
+                # Hold the real adapter lock inside observe(), before snapshot capture.
+                entered.set()
+                release.wait(10)
+            return details(adapter, subject)
+
+        with patch.object(GithubCommunication, "details", slow):
+            try:
+                self.peer.issues.append({**self.peer.issues[0], "id": 2, "number": 2,
+                                         "title": "Independent PR", "pull_request": {},
+                                         "updated_at": "2026-11-11T00:00:10Z"})
+                self.assertTrue(entered.wait(10))
+                service.decide(request, "approve")
+                eventually(lambda: service.communication(plan["id"])["state"] == "confirmed", 4)
+                self.assertEqual(service.communication(plan["id"]).get("preflight_failures", 0), 0)
+                self.assertEqual(len(self.peer.writes), 1)
+                self.assertEqual(self.peer.writes[0][1]["number"], 1)
+            finally:
+                release.set()
+
     def test_send_waits_for_its_own_discussion_and_checks_new_evidence(self):
         service, did, plan, request = self.action()
         worker = service.runtime.maintenance.communication
@@ -153,10 +181,10 @@ class PublicationRecovery(unittest.TestCase):
                                 "communication": QUESTION}]
         original = CommunicationRuntime.freshness
 
-        def offline(worker, row):
+        def offline(worker, row, **options):
             if row["state"] == "awaiting_publication":
                 raise TimeoutError("Offline")
-            return original(worker, row)
+            return original(worker, row, **options)
 
         with patch.object(CommunicationRuntime, "freshness", offline):
             service = self.start(auto=True, poll_seconds=43200)

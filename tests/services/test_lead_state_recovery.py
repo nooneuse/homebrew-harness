@@ -108,7 +108,9 @@ class LeadInstructions(unittest.TestCase):
 
         service = self.start(auto=False)
         service.pause("all")
-        receipts = [service.converse("Queued " + str(n)) for n in range(40)]
+        # Exercise the batch limit with independent queue heads. A later
+        # message in the same conversation must wait for its predecessor.
+        receipts = [service.converse(f"Queued {n}", context=f"thread-{n}") for n in range(40)]
         store = service.runtime.maintenance.store
         with store.db.write() as conn:
             for receipt in receipts[:-1]:

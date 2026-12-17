@@ -969,6 +969,9 @@ class ServiceAgent:
             from .communication.reasoning import public
 
             preview["lead_assessment"] = public(plan)
+        previous_failure = job.get("last_failure", {})
+        if previous_failure.get("attempts") != job["attempts"] - 1:
+            previous_failure = job
         messages = [
             {"role": "system", "content": instruction},
             {
@@ -987,14 +990,10 @@ class ServiceAgent:
                         },
                         "input": preview,
                         "previous_attempt": {
-                            key: job.get(key)
-                            for key in (
-                                "attempts",
-                                "error",
-                                "error_detail",
-                                "error_info",
-                                "unapplied_result",
-                            )
+                            "attempts": job["attempts"],
+                            **{key: previous_failure.get(key) for key in (
+                                "error", "error_detail", "error_info", "unapplied_result"
+                            )},
                         },
                         **(
                             {"project_context": project}
@@ -1070,7 +1069,7 @@ class ServiceAgent:
                             "name": "retry_attempt",
                             "content": json.dumps(
                                 {
-                                    "error": job.get("error_detail"),
+                                    "error": previous_failure.get("error_detail"),
                                     "instruction": "This is a new explicitly admitted attempt. Correct the failed response using current evidence and the current contract.",
                                 },
                                 ensure_ascii=False,

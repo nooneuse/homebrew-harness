@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from homebrew_harness.services.agent import ServiceAgent
+from homebrew_harness.services.job_contracts import JobContract
 from tests.runtime.test_interaction import eventually
 from tests.services import test_maintenance as fixture
 from tests.services.p2_fixture import completion
@@ -173,6 +174,79 @@ class JobScheduling(unittest.TestCase):
         self.release.set()
         eventually(lambda: service.job(b)["state"] == "completed", 15)
         self.assertEqual(self.calls, [a, a, a, b])
+
+    def test_backoff_holds_only_its_context_and_success_retires_the_error(self):
+        service = self.start()
+        service.pause("all")
+        store = service.runtime.maintenance.store
+        first = service.converse("Recommend an option.")
+        job = store.claim_job()
+        second = service.converse("Use that option.")
+        with patch("homebrew_harness.services.maintenance_store.backoff", return_value=600):
+            store.finish(job, error=ValueError("Temporary failure"))
+        self.assertFalse(store.has_waiter())
+        other = service.converse("Unrelated.", context="other")
+        free = store.claim_job()
+        self.assertEqual(free["id"], other["job_id"])
+        store.finish(free, {"text": "Independent."})
+        self.assertIsNone(store.claim_job())
+        with patch("homebrew_harness.services.maintenance_store.time", wraps=time) as clock:
+            clock.time.return_value = service.job(first["job_id"])["next_attempt"]
+            self.assertTrue(store.has_waiter())
+            retry = store.claim_job()
+        self.assertEqual(retry["id"], first["job_id"])
+        self.assertEqual(retry["last_failure"]["error_detail"], "Temporary failure")
+        self.assertFalse(service.conversation(first["id"]).get("error_detail"))
+        store.finish(retry, {"text": "Option A."})
+        self.assertFalse(service.job(retry["id"]).get("error_detail"))
+        self.assertFalse(service.conversation(first["id"]).get("error_detail"))
+        followup = store.claim_job()
+        self.assertEqual(followup["id"], second["job_id"])
+        history = JobContract(store, followup).history(0)["items"]
+        self.assertEqual(history[0]["result_preview"], "Option A.")
+
+    def test_pause_preserves_position_and_stop_releases_it_with_history(self):
+        service = self.start()
+        service.pause("all")
+        store = service.runtime.maintenance.store
+        first = service.converse("Pause me.")["job_id"]
+        second = service.converse("Next.")["job_id"]
+        service.control_job(first, "pause")
+        self.assertIsNone(store.claim_job())
+        service.control_job(first, "resume")
+        running = store.claim_job()
+        self.assertEqual(running["id"], first)
+        service.control_job(first, "pause")
+        store.finish(running, error=ValueError("Paused"))
+        self.assertFalse(store.has_waiter())
+        service.control_job(first, "stop")
+        followup = store.claim_job()
+        self.assertEqual(followup["id"], second)
+        self.assertEqual(JobContract(store, followup).history(0)["items"][0]["state"], "stopped")
+
+    def test_replaying_a_pause_does_not_stop_a_new_execution(self):
+        service = self.start()
+        service.pause("all")
+        store = service.runtime.maintenance.store
+        first = service.converse("Hold this message.")["job_id"]
+        service.control_job(first, "pause", request_id="pause-once")
+        service.control_job(first, "resume")
+        running = store.claim_job()
+        store.prepare_job(running, execution_id="next-execution")
+        with patch.object(service.runtime.work_executions, "manager") as manager:
+            service.control_job(first, "pause", request_id="pause-once")
+            manager.assert_not_called()
+        self.assertFalse(service.job(first)["pause_requested"])
+
+    def test_stopping_active_conversation_discards_late_result(self):
+        service, a, b = self.queue(reads=0, context="A")
+        service.control_job(a, "stop", request_id="end-first")
+        self.release.set()
+        eventually(lambda: service.job(b)["state"] == "completed", 10)
+        self.assertEqual(service.job(a)["state"], "stopped")
+        first = service.conversation(service.job(a)["target"])
+        self.assertEqual(first["state"], "stopped")
+        self.assertNotIn("result", first)
 
     def test_two_long_jobs_rotate_repeatedly_on_one_attempt_each(self):
         service, a, b = self.queue(reads=3, other_reads=3, job_turns=4)

@@ -59,6 +59,32 @@ class PhaseOutputs(unittest.TestCase):
         store.ms.finish(resumed, agent.run(resumed))
         self.assertEqual([r["model"] for r in self.peer.models], ["planner", "writer"])
 
+    def test_yielded_retry_keeps_feedback_without_a_current_error(self):
+        from homebrew_harness.services.agent import JobYielded
+
+        service, store, job, _ = self.setup_job()
+        agent = service.runtime.maintenance.agent
+        store.ms.finish(job, error=ValueError("First attempt failed"))
+        service.control_job(job["id"], "resume")
+        retry = store.ms.claim_job()
+        service.converse("Unrelated question.")
+        with self.assertRaises(JobYielded):
+            agent.run(retry)
+        store.ms.finish(retry, yielded_seconds=1)
+        self.assertIn("First attempt failed", str(self.peer.models[0]["messages"]))
+        parked = service.job(job["id"])
+        self.assertEqual(parked["last_failure"]["error_detail"], "First attempt failed")
+        for field in ("error", "error_detail", "error_code", "error_info", "error_stage"):
+            self.assertIsNone(parked.get(field))
+        health = service.health()["communication"]
+        self.assertEqual(health["retrying"]["count"], 0)
+        self.assertIsNone(health["queued"]["examples"][0]["message"])
+        store.ms.finish(store.ms.claim_job(), {"text": "OK"})
+        resumed = store.ms.claim_job()
+        finished = store.ms.finish(resumed, agent.run(resumed))
+        self.assertEqual(finished["state"], "completed")
+        self.assertEqual(finished["last_failure"], parked["last_failure"])
+
     def test_retry_after_interrupted_draft_shows_changed_overview_to_planner(self):
         self.models()
         readme = self.project / 'README.md'

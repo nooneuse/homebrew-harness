@@ -43,6 +43,29 @@ def section(kind):
     return "service_jobs_model" if kind == "jobs" else "service_" + kind
 
 
+# Pausing a Work protects its recovery basis from ordinary triage. A Run
+# suspended for changed requirements still needs its replacement assessment.
+# Keep obsolete revisions eligible for the normal stale-job checks.
+HELD_TRIAGE = """
+    json_extract(j.value,'$.kind')='triage' AND EXISTS (
+        SELECT 1 FROM records w
+        WHERE w.section='service_work' AND w.key=json_extract(j.value,'$.target')
+          AND w.owner=j.owner AND json_extract(w.value,'$.pause_requested')=1
+          AND NOT coalesce(json_extract(w.value,'$.cancel_requested'),0)
+          AND json_extract(w.value,'$.requirements_revision')=json_extract(j.value,'$.revision')
+          AND json_extract(w.value,'$.state')!='in_progress'
+    )
+"""
+
+
+def archive_failure(job):
+    """Keep the last attempt's diagnostic separate from the current status."""
+    fields = ("error", "error_detail", "error_code", "error_info", "error_stage", "unapplied_result")
+    previous = {key: job.pop(key) for key in fields if key in job}
+    if previous.get("error_stage") or previous.get("error_detail"):
+        job["last_failure"] = {"attempts": job["attempts"], **previous}
+
+
 class MaintenanceStore:
     def __init__(self, store, header, policy):
         self.store, self.db, self.header, self.policy = store, store.db, header, policy
@@ -120,7 +143,8 @@ class MaintenanceStore:
                 "discussion_assessment",
                 "discussion_prompts",
                 "phase_outputs",
-            "phase_checkpoints",
+                "phase_checkpoints",
+                "last_failure",
                 "unapplied_result",
                 "integration",
                 "integration_quality",
@@ -426,6 +450,8 @@ class MaintenanceStore:
             if (
                 work["requirements_revision"] == job["revision"]
                 and work["state"] == "new"
+                and not work.get("pause_requested")
+                and not work.get("cancel_requested")
             ):
                 work.update(error="triage_failed", revision=work["revision"] + 1)
                 self.db._put(conn, "service_work", work["id"], work)
@@ -443,11 +469,10 @@ class MaintenanceStore:
     def _ready_jobs(self, conn, *, peek=False):
         from homebrew_harness.runtime.limits import current_limits
 
-        # Only the oldest eligible message of each context can run. Rank before
-        # excluding this generation's running job so it still holds its place
-        # within that context. Keep large checkpoints out of the sort.
+        # Rank unfinished messages before testing eligibility. A paused,
+        # running or backing-off head holds only its own conversation.
         return conn.execute(
-            """
+            f"""
             WITH ready AS (
                 SELECT j.rowid AS position,
                        max(coalesce(json_extract(j.value,'$.yielded_at'),
@@ -455,6 +480,10 @@ class MaintenanceStore:
                            coalesce(json_extract(j.value,'$.next_attempt'),0)) AS queued,
                        json_extract(j.value,'$.state')='running'
                            AND json_extract(j.value,'$.generation') IS ? AS claimed,
+                       json_extract(j.value,'$.state')!='paused'
+                           AND coalesce(json_extract(j.value,'$.pause_requested'),0)=0
+                           AND coalesce(json_extract(j.value,'$.next_attempt'),0)<=?
+                           AND NOT ({HELD_TRIAGE}) AS eligible,
                        row_number() OVER (
                            PARTITION BY m.key IS NULL,
                                coalesce(json_extract(m.value,'$.context'),j.key)
@@ -465,16 +494,14 @@ class MaintenanceStore:
                  AND json_extract(j.value,'$.kind')='conversation'
                  AND m.key=json_extract(j.value,'$.target')
                 WHERE j.section='service_jobs_model' AND j.owner=?
-                  AND json_extract(j.value,'$.state') IN ('queued','running')
-                  AND coalesce(json_extract(j.value,'$.pause_requested'),0)=0
-                  AND coalesce(json_extract(j.value,'$.next_attempt'),0)<=?
+                  AND json_extract(j.value,'$.state') IN ('queued','running','paused')
             )
             SELECT CASE WHEN ? THEN NULL ELSE j.value END
             FROM ready JOIN records j ON j.rowid=ready.position
-            WHERE ordinal=1 AND NOT claimed
+            WHERE ordinal=1 AND eligible AND NOT claimed
             ORDER BY queued,position LIMIT ?
             """,
-            (self.header["generation"], "service:" + self.id, time.time(),
+            (self.header["generation"], time.time(), "service:" + self.id,
              peek, 1 if peek else current_limits().service_job_batch),
         ).fetchall()
 
@@ -524,6 +551,9 @@ class MaintenanceStore:
                     self.fail_target(conn, job)
                     self.db._put(conn, "service_jobs_model", job["id"], job)
                     continue
+                archive_failure(job)
+                if job["kind"] == "conversation" and job["attempts"] and not continuing:
+                    self.message_state(conn, job, "queued")
                 job.update(
                     state="running",
                     started_at=time.time(),
@@ -791,11 +821,24 @@ class MaintenanceStore:
         with self.db.write() as conn:
             meta = self.store.guard(conn, self.header)
             current = self.db._get(conn, "service_jobs_model", job["id"])
+            if current["kind"] == "conversation" and current["state"] == "stopped":
+                # A stop can commit while the execution is returning a proposal.
+                return current
             if (
                 current["state"] != "running"
                 or current["generation"] != self.header["generation"]
             ):
                 raise ValueError("Job ownership changed.")
+            if (
+                current["kind"] == "triage" and error is None and yielded_seconds is None
+                and conn.execute(
+                    f"SELECT 1 FROM records j WHERE j.section='service_jobs_model' "
+                    f"AND j.key=? AND {HELD_TRIAGE}", (current["id"],)
+                ).fetchone()
+            ):
+                # The operator paused the Work after claim. Preserve the validated
+                # phase output for revalidation on resume without applying it now.
+                yielded_seconds = max(0, time.time() - current["started_at"])
             if yielded_seconds is not None:
                 current.update(
                     state="paused" if current.get("pause_requested") else "queued",
@@ -806,9 +849,11 @@ class MaintenanceStore:
                 )
                 self.put(conn, "jobs", current)
                 return current
-            if current.get('pause_requested'):
-                current.update(state='paused',error='job_paused',next_attempt=0)
-                self.db._put(conn,'service_jobs_model',job['id'],current)
+            if current.get("pause_requested"):
+                current.update(state="paused", error="job_paused", next_attempt=0)
+                if current["kind"] == "conversation":
+                    self.message_state(conn, current, "paused")
+                self.put(conn, "jobs", current)
                 return current
             if meta["state"] == "stopping":
                 current.update(state="queued", error="service_stopping", next_attempt=0)
@@ -875,6 +920,13 @@ class MaintenanceStore:
                 )
             self.db._put(conn, "service_jobs_model", job["id"], current)
             return current
+
+    def message_state(self, conn, job, state):
+        message = self.get("messages", job["target"], conn)
+        for key in ("error", "error_detail", "error_info"):
+            message.pop(key, None)
+        message.update(state=state)
+        self.put(conn, "messages", message)
 
     def message(self, conn, payload, request_id):
         value = text(payload.get("text"))
