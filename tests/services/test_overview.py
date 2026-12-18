@@ -10,6 +10,8 @@ from homebrew_harness import RemoteService
 from homebrew_harness.cli import main
 from homebrew_harness.contracts import SDKError
 from homebrew_harness.platforms.contracts import ObjectRef
+from homebrew_harness.runtime.runtime_state import RecoveryRequired
+from homebrew_harness.security.approval_review import ReviewConfig
 from homebrew_harness.services import overview
 from homebrew_harness.services.protocol import response_size
 from tests.services import test_inbox, test_incident_reliability, test_isolated_workspaces as isolated
@@ -100,6 +102,106 @@ class OverviewTests(unittest.TestCase):
         self.assertTrue(all(c["work_id"] == work.id for c in changes))
         self.assertEqual(service.overview()["counts"]["work"], 3)
 
+    def test_pause_and_recovery_have_their_own_wait_independent_of_approvals(self):
+        service = self.start(auto=False)
+        service.pause("all")
+        work = service.work.get(self.seed(service, "Review this")["work_id"])
+        review = service.runtime.approval_review
+        review.config = ReviewConfig(mode="auto_review", kinds=("work_authority",))
+        work.pause()
+
+        def check(work_wait, decision_wait):
+            rows = {r["section"]: r for r in service.overview()["items"]}
+            self.assertEqual(rows["work"]["waiting_on"], work_wait)
+            self.assertEqual(rows["blockers"]["code"], "work_paused")
+            self.assertEqual(rows["blockers"]["waiting_on"], work_wait)
+            self.assertEqual(rows["decisions"]["waiting_on"], decision_wait)
+
+        check("maintainer", "runtime")
+        review.config = ReviewConfig(mode="manual")
+        work.plan_recovery("Inspect current evidence")
+        check("runtime", "maintainer")
+
+    def test_unavailable_workspace_does_not_inherit_a_delegated_wait(self):
+        service = self.start(auto=False)
+        service.pause("all")
+        request = self.seed(service, "Renew authority")
+        runtime = service.runtime
+        runtime.approval_review.config = ReviewConfig(mode="auto_review", kinds=("work_authority",))
+        # The active Run cannot supply native requests. Its service decision is still visible.
+        work = service.store.work(request["work_id"])
+        active = dict(work, state="in_progress", run_id="run_" + "a" * 32)
+        with patch.object(runtime.store, "active_works", return_value=[active]), patch.object(
+            runtime, "child_for", side_effect=OSError("unavailable")
+        ):
+            rows = {r["section"]: r for r in service.overview()["items"]}
+        self.assertEqual(rows["blockers"]["code"], "native_requests_unavailable")
+        self.assertEqual(rows["work"]["waiting_on"], "unknown")
+        self.assertEqual(rows["decisions"]["waiting_on"], "runtime")
+
+    def test_missing_recovery_and_progress_only_affect_their_work(self):
+        service = self.start(auto=False)
+        service.pause("all")
+        work = service.work.submit("Recover")
+        work.pause()
+        work.plan_recovery()
+        healthy = self.seed(service, "Still available")
+        store = service.runtime.maintenance.store
+        with store.db.write() as conn:
+            original = store.get("work", work.id, conn)
+            store.put(conn, "work_progress", {"id": "another_progress", "work_id": healthy["work_id"]})
+            store.put(conn, "jobs", {"id": "other_job", "kind": "recovery_plan",
+                                     "target": healthy["work_id"], "state": "completed"})
+        for broken, flag in [
+            ({"recovery_request": {"job_id": "other_job"}}, "recovery_unavailable"),
+            ({"progress_ref": "another_progress"}, "progress_unavailable"),
+            ({"recovery_request": {"job_id": "job_" + "0" * 32}}, "recovery_unavailable"),
+            ({"progress_ref": "progress_missing"}, "progress_unavailable"),
+            ({"requirements_id": "requirements_missing"}, "recovery_unavailable"),
+        ]:
+            with self.subTest(flag=flag, reference=list(broken)):
+                with store.db.write() as conn:
+                    store.put(conn, "work", {**original, **broken})
+                page = service.overview(section="work")
+                items = {item["id"]: item for item in page["items"]}
+                self.assertTrue(items[work.id][flag])
+                self.assertEqual(items[work.id]["waiting_on"], "unknown")
+                self.assertNotIn("recovery_job_id", items[work.id])
+                self.assertEqual(items[healthy["work_id"]]["waiting_on"], "maintainer")
+                blocker, = service.overview(section="blockers")["items"]
+                self.assertTrue(blocker[flag])
+                self.assertEqual(blocker["waiting_on"], "unknown")
+                self.assertTrue(service.overview(section="changes")["items"])
+                self.assertIn(flag, overview.render_text(page))
+        with store.db.write() as conn:
+            store.put(conn, "work", original)
+        self.assertNotEqual(service.overview()["version"], page["version"])
+        self.assertEqual(service.overview(section="blockers")["items"][0]["waiting_on"], "runtime")
+        # Database-wide failures must never masquerade as an unreadable job.
+        get = store.get
+
+        def fail_read(kind, *args):
+            if kind == "jobs":
+                raise RecoveryRequired("shared storage needs recovery")
+            return get(kind, *args)
+
+        with patch.object(store, "get", side_effect=fail_read):
+            with self.assertRaisesRegex(RecoveryRequired, "shared storage"):
+                overview.page(service.runtime)
+
+    def test_unreadable_decision_link_does_not_hide_other_pending_requests(self):
+        service = self.start(auto=False)
+        service.pause("all")
+        broken = self.seed(service, "Unavailable")
+        good = self.seed(service, "Available")
+        store = service.runtime.maintenance.store
+        with store.db.write() as conn:
+            store.put(conn, "decisions", dict(broken, work_id="work_" + "b" * 32))
+        bad, pending = service.overview(section="decisions")["items"]
+        self.assertEqual((bad["state"], bad["reason"]), ("unavailable", "reference_unavailable"))
+        self.assertEqual((pending["id"], pending["state"]), (good["id"], "pending"))
+        self.assertEqual(service.health()["decisions"]["actionable"], 1)
+
     def test_recovery_job_only_applies_to_current_paused_work(self):
         service = self.start(auto=False)
         service.pause("all")
@@ -165,6 +267,26 @@ class DiscussionTests(unittest.TestCase):
     start = test_incident_reliability.IncidentTests.start
     open_service = test_incident_reliability.IncidentTests.open_service
 
+    def test_pause_retires_delegated_discussion_decision(self):
+        self.open_service()
+        service = self.service
+        service.pause("all")
+        service.runtime.approval_review.config = ReviewConfig(mode="auto_review", kinds=("discussion_requirements",))
+        store = self.store.communication
+        with store.db.write() as conn:
+            subject = ObjectRef("github", "primary", "example/project", "issue", "1", 1).data()
+            row = store.new_discussion(subject, "project")
+            row["state"] = "ready_for_decision"
+            row["projection"]["draft"] = {"scope": "code", "text": "Implement", "acceptance": "Test"}
+            store.put(conn, "discussions", row)
+            request = store.requirements_request(conn, row, {"category": "feature", "reason": "Review"})
+        self.assertEqual(service.overview(section="decisions")["items"][0]["waiting_on"], "runtime")
+        service.control_discussion(row["id"], "pause")
+        page = service.overview(section="discussions")
+        self.assertEqual(page["items"][0]["waiting_on"], "maintainer")
+        self.assertEqual(page["counts"]["decisions"], 0)
+        self.assertEqual(self.store.get("decisions", request["id"])["state"], "stale")
+
     def test_all_blockers_and_only_current_evidence(self):
         self.open_service()
         self.service.pause("all")
@@ -202,6 +324,31 @@ class DeliveryTests(unittest.TestCase):
     start = delivery.FlowTests.start
     run_git = delivery.FlowTests.run_git
 
+    def test_missing_and_misdirected_candidates_do_not_hide_other_work(self):
+        service = self.start()
+        service.pause("all")
+        store = service.runtime.maintenance.delivery.store
+        wid = service.work.submit("Affected").id
+        other = service.work.submit("Independent").id
+        cid = "changeset_" + "a" * 32
+        with store.db.write() as conn:
+            work = store.get("work", wid, conn)
+            store.put(conn, "work", dict(work, state="review", changeset_id=cid))
+        for target in (None, "work_" + "e" * 32, other):
+            with self.subTest(target=target):
+                if target:
+                    with store.db.write() as conn:
+                        store.put(conn, "changesets", dict(id=cid, work_id=target, state="failed",
+                                  requirements_revision=0, policy=store.policy, error_detail="unrelated"))
+                page = service.overview(section="work")
+                rows = {r["id"]: r for r in page["items"]}
+                self.assertTrue(rows[wid]["delivery_unavailable"])
+                self.assertEqual(rows[wid]["waiting_on"], "unknown")
+                self.assertNotIn("delivery_unavailable", rows[other])
+                self.assertEqual(page["counts"]["deliveries"], 0)
+                self.assertNotIn("unrelated", str(service.overview()))
+                self.assertIn("delivery_unavailable", overview.render_text(page))
+
     def test_current_pr_and_superseded_candidate(self):
         service = self.start()
         service.pause("all")
@@ -233,6 +380,62 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(latest["counts"]["deliveries"], 0)
         self.assertEqual(latest["counts"]["blockers"], 0)
         self.assertNotIn("late failure", str(latest))
+        item, = service.overview(section="work")["items"]
+        self.assertNotIn("delivery_unavailable", item)
+        self.assertNotIn("changeset_id", item)
+        self.assertEqual(item["waiting_on"], "runtime")
+        with store.db.write() as conn:
+            renewed = store.get("work", wid, conn)
+            store.ms.grant(conn, renewed, {"scope": "code", "plan": "New request"}, "operator:test")
+        approved, = service.overview(section="work")["items"]
+        self.assertEqual(approved["state"], "approved")
+        self.assertEqual(approved["waiting_on"], "runtime")
+        self.assertNotIn("delivery_unavailable", approved)
+
+    def test_health_overview_and_incidents_share_the_current_candidate(self):
+        service = self.start(operations={"health_seconds": 60})
+        service.pause("all")
+        store = service.runtime.maintenance.delivery.store
+        wid = service.work.submit("Replacement").id
+        row = dict(id="changeset_" + "a" * 32, work_id=wid, state="failed", revision=1,
+                   requirements_revision=1, policy=store.policy, error_detail="failed delivery")
+        with store.db.write() as conn:
+            work = store.get("work", wid, conn)
+            work.update(state="review", changeset_id=row["id"], requirements_revision=1)
+            store.put(conn, "work", work)
+        for changes, work_changes, reason in [
+            ({"requirements_revision": 0}, {}, None),
+            ({"handoff_ref": "older_progress"}, {}, None),
+            ({"policy": "old_policy"}, {}, "policy_changed"),
+            ({}, {"authority": {"revoked": True}}, "authority_revoked"),
+            ({}, {"cancel_requested": True}, "cancel_requested"),
+            ({}, {}, "current"),
+        ]:
+            with self.subTest(changes=changes, work_changes=work_changes):
+                with store.db.write() as conn:
+                    store.put(conn, "work", {**work, **work_changes})
+                    store.put(conn, "changesets", {**row, **changes})
+                expected = int(reason == "current")
+                self.assertEqual(sum(i["code"] == "delivery_blocked" for i in service.health()["issues"]), expected)
+                service.runtime.operations.observe()
+                incidents = service.store.runtime.items("service_incidents").values()
+                self.assertEqual(sum(i["issue"]["code"] == "delivery_blocked" for i in incidents), expected)
+                page = service.overview()
+                self.assertEqual(page["counts"]["deliveries"], expected)
+                self.assertEqual(page["counts"]["blockers"], expected)
+                item, = service.overview(section="work")["items"]
+                self.assertNotIn("delivery_unavailable", item)
+                if expected:
+                    self.assertIn("incident_id", page["items"][0])
+                else:
+                    self.assertEqual(item.get("delivery_inactive_reason"), reason)
+
+        # A real incident must also resolve when a replacement supersedes it.
+        with store.db.write() as conn:
+            store.put(conn, "work", dict(work, requirements_revision=2))
+        service.runtime.operations.observe()
+        incidents = service.store.runtime.items("service_incidents").values()
+        self.assertEqual([r["state"] for r in incidents if r["issue"]["code"] == "delivery_blocked"], ["resolved"])
 
 
 class RunTests(unittest.TestCase):

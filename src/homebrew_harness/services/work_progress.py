@@ -8,21 +8,19 @@ from homebrew_harness.storage.work_snapshot import freeze, verify
 from .work_workspaces import run_storage
 
 
-def current(runtime, work, conn=None):
-    if not runtime.maintenance:
-        return None
-    reference = work.get("progress_ref")
-    record = (
-        runtime.maintenance.store.get("work_progress", reference, conn) if reference else None
-    )
-    if (
-        record
-        and record["work_id"] == work["id"]
+def matches(work, record):
+    return (
+        record["work_id"] == work["id"]
         and record["requirements_revision"] == work["requirements_revision"]
         and record.get("write_paths") == list(work["run_spec"]["write_paths"])
-    ):
-        return record
-    return None
+    )
+
+
+def current(runtime, work):
+    if not runtime.maintenance or not work.get("progress_ref"):
+        return None
+    record = runtime.maintenance.store.get("work_progress", work["progress_ref"])
+    return record if record and matches(work, record) else None
 
 
 def view(runtime, work):

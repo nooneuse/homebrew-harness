@@ -18,6 +18,7 @@ def snapshot(runtime, *, connection=None, observed_decisions=None, native_sample
     counts = {}
     maintenance = runtime.maintenance
     communication = getattr(maintenance, "communication", None)
+    delivery = maintenance.delivery if maintenance else None
     with reading() as conn:
         # Counts, publication actions and discussions must describe one snapshot.
         if connection is None:
@@ -53,8 +54,10 @@ def snapshot(runtime, *, connection=None, observed_decisions=None, native_sample
             "AND json_extract(value,'$.handoff_failure.revision')=json_extract(value,'$.revision')",
             ("service:" + runtime.id,),
         ).fetchall()
-        delivery_blockers = [json.loads(raw) for raw, in conn.execute(
-            "SELECT candidate.value FROM records AS candidate JOIN records AS work "
+        # A Work can retain its previous candidate while a replacement is prepared.
+        delivery_blockers = []
+        for raw, work in conn.execute(
+            "SELECT candidate.value,work.value FROM records AS candidate JOIN records AS work "
             "ON work.section='service_work' AND work.owner=candidate.owner "
             "AND work.key=json_extract(candidate.value,'$.work_id') "
             "AND json_extract(work.value,'$.changeset_id')=candidate.key "
@@ -62,10 +65,12 @@ def snapshot(runtime, *, connection=None, observed_decisions=None, native_sample
             "WHERE candidate.section='service_changesets' AND candidate.owner=? "
             "AND (json_extract(candidate.value,'$.state') IN ('failed','quality_failed','blocked','verification_blocked','repair_waiting','repair_waiting_authority','publication_denied','publication_attention','publication_failed') "
             "OR json_extract(candidate.value,'$.error')='delivery_action_denied')",
-            ("service:" + runtime.id,))]
+            ("service:" + runtime.id,)):
+            row = json.loads(raw)
+            if delivery and delivery.store.inactive_reason(row, json.loads(work)) is None:
+                delivery_blockers.append(row)
 
     free = shutil.disk_usage(runtime.store.root).free
-    delivery = maintenance.delivery if maintenance else None
     from homebrew_harness.services.request_views import summary
     decisions = summary(maintenance, connection=connection, observed=observed_decisions) if maintenance else {"actionable": 0, "unavailable": 0, "unavailable_examples": [], "oldest_actionable": None}
     pending = decisions["oldest_actionable"]

@@ -8,9 +8,11 @@ from homebrew_harness.runtime.limits import current_limits, expired
 from .inbox import _display
 from .operations import health, incidents
 from .protocol import fingerprint, response_size
+from .store import RecordUnavailable
 
 SECTIONS = ("blockers", "decisions", "work", "deliveries", "discussions", "changes")
 HISTORY_LIMIT = 100
+UNAVAILABLE = ("delivery_unavailable", "progress_unavailable", "recovery_unavailable")
 
 
 def _fields(row, *keys):
@@ -65,23 +67,54 @@ def _delivery_wait(row):
     return "runtime"
 
 
-def _recovery(runtime, conn, work):
+def _recovery(runtime, conn, work, item):
     from .job_contracts import work_context
 
     request = work.get("recovery_request")
     if not runtime.maintenance or not request or work.get("cancel_requested") or not work.get("pause_requested"):
         return {}
     store = runtime.maintenance.store
-    job = store.get("jobs", request["job_id"], conn)
-    if (job["kind"] != "recovery_plan" or job["target"] != work["id"]
-            or job["revision"] != work["requirements_revision"] or job["state"] == "stale"
-            or job["input"]["basis"] != fingerprint(work_context(store, work, conn))):
-        return {}
+    if item.get("progress_unavailable"):
+        return {"recovery_unavailable": True}
+    try:
+        job = store.get("jobs", request.get("job_id"), conn)
+        if job["kind"] != "recovery_plan" or job["target"] != work["id"]:
+            return {"recovery_unavailable": True}
+        if (job["revision"] != work["requirements_revision"] or job["state"] == "stale"
+                or job["input"]["basis"] != fingerprint(work_context(store, work, conn))):
+            return {}
+    except RecordUnavailable:
+        # The recovery basis also references accepted requirements and progress.
+        return {"recovery_unavailable": True}
     return {"recovery_job_id": job["id"], "recovery_state": job["state"]}
 
 
+def _delivery(store, conn, work, item, waits):
+    try:
+        row = store.get("changesets", work["changeset_id"], conn)
+    except RecordUnavailable:
+        row = None
+    reason = store.inactive_reason(row, work)
+    if reason:
+        if reason == "unavailable":
+            item["delivery_unavailable"] = True
+        elif reason not in {"requirements_changed", "handoff_changed"}:
+            item["delivery_inactive_reason"] = reason
+        return None
+    item["changeset_id"] = row["id"]
+    candidate = _fields(row, "id", "work_id", "revision", "state", "requirements_revision")
+    if row.get("error"):
+        candidate["reason"] = _display(row["error"], 100)
+    if (row.get("candidate") or {}).get("commit"):
+        candidate["commit"] = row["candidate"]["commit"]
+    if row.get("change_request"):
+        candidate["change_request"] = _subject(row["change_request"])
+    candidate["waiting_on"] = waits.get(row["id"], _delivery_wait(row))
+    return candidate
+
+
 def _work(runtime, conn, rows, runs, unavailable, waits, groups):
-    from .work_progress import current
+    from .work_progress import matches
 
     delivery = runtime.maintenance and runtime.maintenance.delivery
     for work in rows("work", "json_extract(value,'$.state') NOT IN "
@@ -91,9 +124,16 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups):
         for flag in ("pause_requested", "cancel_requested"):
             if work.get(flag):
                 item[flag] = True
-        if current(runtime, work, conn):
-            item["progress_ref"] = work["progress_ref"]
-        item.update(_recovery(runtime, conn, work))
+        if work.get("progress_ref") and runtime.maintenance:
+            try:
+                progress = runtime.maintenance.store.get("work_progress", work["progress_ref"], conn)
+            except RecordUnavailable:
+                progress = None
+            if not progress or progress.get("work_id") != wid:
+                item["progress_unavailable"] = True
+            elif matches(work, progress):
+                item["progress_ref"] = work["progress_ref"]
+        item.update(_recovery(runtime, conn, work, item))
         if work.get("subject"):
             item["subject"] = _subject(work["subject"])
         run = runs.get(work.get("run_id"), {})
@@ -101,42 +141,33 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups):
             item["run_state"] = run["status"]
         wait = "unknown" if state in {"deferred", "failed", "needs_info", "proposed"} else "runtime"
         if work.get("changeset_id") and delivery:
-            try:
-                row = delivery.store.get("changesets", work["changeset_id"], conn)
-                if delivery.store.current(row, conn)["id"] != wid:
-                    raise ValueError("Candidate belongs to another work.")
-            except ValueError:
-                item["delivery_unavailable"] = True
+            candidate = _delivery(delivery.store, conn, work, item, waits)
+            if candidate:
+                groups["deliveries"].append(candidate)
+                wait = candidate["waiting_on"]
+            elif item.get("delivery_inactive_reason"):
                 wait = "unknown"
-            else:
-                item["changeset_id"] = row["id"]
-                candidate = _fields(row, "id", "work_id", "revision", "state", "requirements_revision")
-                if row.get("error"):
-                    candidate["reason"] = _display(row["error"], 100)
-                if (row.get("candidate") or {}).get("commit"):
-                    candidate["commit"] = row["candidate"]["commit"]
-                if row.get("change_request"):
-                    candidate["change_request"] = _subject(row["change_request"])
-                wait = waits.get(row["id"], _delivery_wait(row))
-                groups["deliveries"].append(dict(candidate, waiting_on=wait))
         code = None
         if state == "new" and work.get("error") == "triage_failed":
             code, wait = "triage_failed", "unknown"
         if state == "failed" or run.get("status") == "blocked":
             code = "work_failed" if state == "failed" else "run_blocked"
             wait = "unknown"
+        # A decision cannot resume paused work or replace missing evidence.
+        wait = waits.get(wid, wait)
         if work.get("pause_requested") or run.get("status") == "paused":
             code = code or "work_paused"
             wait = "runtime" if item.get("recovery_state") in {"queued", "running"} else "maintainer"
-        if wid in unavailable:
+        if wid in unavailable or any(item.get(key) for key in UNAVAILABLE):
             wait = "unknown"
-        item["waiting_on"] = waits.get(wid, wait)
+        item["waiting_on"] = wait
         if code:
             blocker = (run.get("model_blocker") or {}) if code == "run_blocked" else {}
             groups["blockers"].append(dict(
                 code=code, target=wid, work_id=wid, waiting_on=item["waiting_on"],
                 message=_display(blocker.get("reason") or work.get("error_detail") or work.get("error") or "", 200),
-                **_fields(item, "revision", "run_id", "progress_ref", "recovery_job_id", "recovery_state")))
+                **_fields(item, "revision", "run_id", "progress_ref", "recovery_job_id", "recovery_state",
+                          *UNAVAILABLE)))
         groups["work"].append(item)
 
 
@@ -147,8 +178,6 @@ def _blockers(rows, snapshot, groups):
     sources = {s["id"]: s["reason"] for s in snapshot["sources"]}
     for issue in snapshot["issues"]:
         code, target = issue["code"], issue["target"]
-        if code == "delivery_blocked" and issue["changeset_id"] not in candidates:
-            continue
         item = _fields(issue, "code", "target", "state", "changeset_id", "job_id", "reasoning_job_id",
                        "action_id", "request_id", "discussion_id", "operation", "reason_code", "next_attempt")
         if code in {"delivery_blocked", "handoff_failed", "native_requests_unavailable"}:
@@ -231,7 +260,9 @@ def _snapshot(runtime, conn):
         item = _fields(row, "id", "state", "revision", "seq", "work_id", "input_revision")
         wait = {"waiting_participant": "participant", "waiting_operator": "maintainer",
                 "paused": "maintainer", "blocked": "unknown"}.get(row["state"], "runtime")
-        item.update(subject=_subject(row["subject"]), waiting_on=waits.get(row["id"], wait))
+        if row["state"] != "paused":
+            wait = waits.get(row["id"], wait)
+        item.update(subject=_subject(row["subject"]), waiting_on=wait)
         groups["discussions"].append(item)
     _work(runtime, conn, rows, runs, set(unavailable), waits, groups)
     groups["blockers"].extend(_blockers(rows, facts, groups))
@@ -294,6 +325,7 @@ def render_text(page):
                  row.get("id") or row.get("target"), row.get("work_id"), row.get("discussion_id"),
                  row.get("action_id"), row.get("changeset_id"), row.get("job_id"),
                  row.get("incident_id"), row.get("recovery_job_id"), row.get("recovery_state"),
+                 *(key for key in UNAVAILABLE if row.get(key)), row.get("delivery_inactive_reason"),
                  "waiting on " + row["waiting_on"] if row.get("waiting_on") else None,
                  row.get("preview") or row.get("message") or row.get("reason"),
                  "details omitted" if row.get("details_omitted") else None]

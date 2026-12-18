@@ -35,6 +35,10 @@ homebrew-harness service overview SERVICE_ID --section blockers --limit 10
 
 `waiting_on` 标明当前依赖的维护者（`maintainer`）、参与者（`participant`）、审查者（`reviewer`）、运行时（`runtime`）或外部 CI（`external_ci`）。证据不足时显示 `unknown`。服务的暂停范围单独显示。要核对原始记录，可凭编号调用 `service.work.get(id)`、`service.delivery(id)`、`service.discussion(id)`、`service.record("incidents", id)` 或 `service.operation(id)`。简短预览仍可能包含私有信息。
 
+各对象分别说明自己在等谁。手动暂停的 Work 等待维护者，关联的自动审批仍可等待运行时。如果当前恢复任务已排队或正在运行，Work 等待运行时。关联记录缺失或归属错误时，Work 显示 `unknown`，并用 `delivery_unavailable`、`progress_unavailable` 或 `recovery_unavailable` 标明无法核实的部分。其他记录仍可查阅。共享数据库故障仍会使查询失败。
+
+健康检查、故障巡检和总览都会忽略旧需求或旧交接对应的候选故障。交付策略变更、请求取消或授权撤销时，可在 Work 的 `delivery_inactive_reason` 中查看原因。查询保留历史候选和原有审批。
+
 ```python
 page = service.overview(section="blockers")
 version = page["version"]

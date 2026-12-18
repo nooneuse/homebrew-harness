@@ -17,7 +17,7 @@ from pathlib import Path
 from .protocol import request_key, fingerprint
 from .operations import incidents
 from .maintenance_spec import text, number
-from .store import WorkQueueFull, work_decisions_closed
+from .store import RecordUnavailable, WorkQueueFull, work_decisions_closed
 
 SECTIONS = {
     "work_progress",
@@ -102,7 +102,7 @@ class MaintenanceStore:
             else self.store.runtime.get(section(kind), identity)
         )
         if not value or value.get("service_id") != self.id:
-            raise ValueError("Record belongs to another service.")
+            raise RecordUnavailable("Record belongs to another service.")
         return value
 
     def put(self, conn, kind, value):

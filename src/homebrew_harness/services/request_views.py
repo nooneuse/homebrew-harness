@@ -6,8 +6,9 @@ from contextlib import nullcontext
 
 from homebrew_harness.runtime.limits import current_limits
 
+from .delivery.git import StaleDelivery
 from .maintenance_spec import number
-from .store import work_decisions_closed
+from .store import RecordUnavailable, work_decisions_closed
 
 
 def _project(maintenance, value, work_id, conn=None):
@@ -32,7 +33,7 @@ def _project(maintenance, value, work_id, conn=None):
             maintenance.delivery.store.current(
                 read("changesets", value["changeset_id"]), conn
             )
-        except ValueError:
+        except (StaleDelivery, RecordUnavailable):
             return None, "candidate_changed"
     if value["kind"] == "delivery_information":
         if maintenance.delivery is None:
@@ -41,7 +42,7 @@ def _project(maintenance, value, work_id, conn=None):
         try:
             row = read("changesets", value["changeset_id"])
             delivery.current(row, conn)
-        except ValueError:
+        except (StaleDelivery, RecordUnavailable):
             return None, "candidate_changed"
         if not delivery.information_matches(row, value):
             return None, "basis_changed"
@@ -110,10 +111,10 @@ def _project(maintenance, value, work_id, conn=None):
             delivery = maintenance.delivery
             if delivery is None:
                 return None, "delivery_not_configured"
-            row = read("changesets", value["changeset_id"])
             try:
+                row = read("changesets", value["changeset_id"])
                 delivery.store.current(row, conn)
-            except ValueError:
+            except (StaleDelivery, RecordUnavailable):
                 return None, "candidate_changed"
             if (row["state"] != "repair_waiting"
                     or value["candidate"]["plan"] != (row.get("ci_diagnosis") or {}).get("plan")
@@ -158,7 +159,10 @@ def summary(maintenance, *, connection=None, observed=None):
                 ("service:" + maintenance.store.id, cursor)).fetchall()
         for cursor, raw in rows:
             value = json.loads(raw)
-            projected, reason = _project(maintenance, value, None, connection)
+            try:
+                projected, reason = _project(maintenance, value, None, connection)
+            except RecordUnavailable:
+                projected, reason = None, "reference_unavailable"
             if observed is not None:
                 observed.append((value, projected, reason))
             if projected and reason is None:

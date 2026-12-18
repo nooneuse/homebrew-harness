@@ -58,6 +58,10 @@ Each page has service state, pause scope, health, counts across all sections, an
 
 `waiting_on` records the observed dependency, such as `maintainer`, `participant`, `reviewer`, `runtime` or `external_ci`. An uncertain dependency is `unknown`. Check service pause scope separately. Inspect details through `service.work.get(id)`, `service.delivery(id)`, `service.discussion(id)`, `service.record("incidents", id)` or `service.operation(id)`. Previews are short and may still contain private content.
 
+Read each object's `waiting_on` independently. A paused Work waits for its maintainer while a delegated approval can still wait for the runtime. If a current recovery job is queued or running, the Work waits for the runtime. When evidence is missing, the Work reports `unknown` and flags the affected reference with `delivery_unavailable`, `progress_unavailable` or `recovery_unavailable`. Other records remain readable. Shared database failures still fail the query.
+
+Health, incident observation and the overview ignore failures from candidates tied to earlier requirements or handoffs. A policy change, cancellation request or revoked authority appears on the Work as `delivery_inactive_reason`. These checks do not discard the previous candidate or modify any approval.
+
 ```python
 page = service.overview(section="blockers")
 version = page["version"]
