@@ -12,6 +12,45 @@ Service 运维提供健康事实、写入者停靠、跨工作区保留引用、
 
 固定调度支持 `action="review_repository"`，例如 `every_seconds=43200` 表示每半天审查。该动作要求 repository_maintenance profile。模型不能指定执行程序、连接地址或任意清理目录。
 
+## 仓库总览
+
+用 `overview` 查看工作在等谁、哪里卡住、去哪里查证。CLI、Text UI（省略服务 ID）、Python 和远程客户端共用这一个只读查询。查询不调用模型、不轮询平台，也不授予权限。
+
+```sh
+homebrew-harness service overview SERVICE_ID
+homebrew-harness service overview SERVICE_ID --section deliveries --json
+homebrew-harness service overview SERVICE_ID --section blockers --limit 10
+```
+
+每页都包含服务状态、暂停范围、健康信息、各分区计数和共用的 `version`。默认的 `all` 先列阻塞，也可以直接选择一个分区。
+
+| 分区 | 可以查到什么 |
+| --- | --- |
+| `blockers` | 健康问题、受影响的动作和工作区、暂停或失败的 Work、阻塞的 Run 和运维操作。仅在证据仍匹配时关联故障和恢复任务编号。 |
+| `decisions` | 服务和活跃 Run 的请求。只有 `pending` 正等待决策。遇到 `expired` 或 `unavailable`，先回收件箱核对。 |
+| `work` | 活跃及可恢复的 Work、需求版本、Run、进展和当前候选引用。 |
+| `deliveries` | 当前候选和关联 PR。等待外部 CI 的 PR 可以处于健康状态。 |
+| `discussions` | 活跃讨论、输入版本和关联 Work。 |
+| `changes` | 按写入倒序展示最近 100 条活动、来源事件及已受理的提交、暂停、继续、重试或取消回执。`history_has_more` 表示还有更早记录。同一次变化可能留下多条记录，适合回看近期上下文。 |
+
+`waiting_on` 标明当前依赖的维护者（`maintainer`）、参与者（`participant`）、审查者（`reviewer`）、运行时（`runtime`）或外部 CI（`external_ci`）。证据不足时显示 `unknown`。服务的暂停范围单独显示。要核对原始记录，可凭编号调用 `service.work.get(id)`、`service.delivery(id)`、`service.discussion(id)`、`service.record("incidents", id)` 或 `service.operation(id)`。简短预览仍可能包含私有信息。
+
+各对象分别说明自己在等谁。手动暂停的 Work 等待维护者，关联的自动审批仍可等待运行时。如果当前恢复任务已排队或正在运行，Work 等待运行时。关联记录缺失或归属错误时，Work 显示 `unknown`，并用 `delivery_unavailable`、`progress_unavailable` 或 `recovery_unavailable` 标明无法核实的部分。其他记录仍可查阅。共享数据库故障仍会使查询失败。
+
+健康检查、故障巡检和总览都会忽略旧需求或旧交接对应的候选故障。交付策略变更、请求取消或授权撤销时，可在 Work 的 `delivery_inactive_reason` 中查看原因。查询保留历史候选和原有审批。
+
+```python
+page = service.overview(section="blockers")
+version = page["version"]
+items = list(page["items"])
+while page["next_cursor"] is not None:
+    page = service.overview(section="blockers", cursor=page["next_cursor"],
+                            expected_version=version)
+    items.extend(page["items"])
+```
+
+翻页时保持分区不变，非零游标必须带上首页版本。CLI 会打印续读参数。每页默认 20 条，最多 100 条，受响应大小限制时可能更少。`details_omitted` 表示该条记录已精简。版本不匹配时丢弃已读部分，从零重新读取，服务重启后也一样。每次查询读取一个 Service 数据库快照，独立采样各子 Run 存储。版本覆盖所有分区展示的事实和服务启动代次，仅观察时间变化不会让版本失效。
+
 ## 健康与操作记录
 
 ```sh

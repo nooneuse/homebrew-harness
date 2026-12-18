@@ -339,23 +339,31 @@ class DeliveryStore:
             self.ms.changed(conn, current["work_id"])
             return current
 
+    def inactive_reason(self, row, work):
+        """Classify a candidate against the Work in the same snapshot."""
+        if (not work or not row or row.get("work_id") != work["id"]
+                or row.get("id") != work.get("changeset_id")
+                or row.get("service_id", self.id) != self.id or work.get("service_id") != self.id):
+            return "unavailable"
+        if row["requirements_revision"] != work["requirements_revision"]:
+            return "requirements_changed"
+        if row.get("handoff_ref") is not None and row["handoff_ref"] != work.get("progress_ref"):
+            return "handoff_changed"
+        if not self.policy_matches(row):
+            return "policy_changed"
+        if work.get("cancel_requested"):
+            return "cancel_requested"
+        if (work.get("authority") or {}).get("revoked"):
+            return "authority_revoked"
+        return None
+
     def current(self, row, conn=None):
         work = (
             self.db._get(conn, "service_work", row["work_id"])
             if conn is not None
             else self.runtime.store.work(row["work_id"], self.id)
         )
-        if (
-            row["requirements_revision"] != work["requirements_revision"]
-            or not self.policy_matches(row)
-            or work.get("changeset_id") != row["id"]
-            or (
-                row.get("handoff_ref") is not None
-                and row["handoff_ref"] != work.get("progress_ref")
-            )
-            or work.get("cancel_requested")
-            or (work.get("authority") or {}).get("revoked")
-        ):
+        if self.inactive_reason(row, work):
             raise StaleDelivery("ChangeSet is stale; prepare a current candidate.")
         return work
 

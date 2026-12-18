@@ -10,6 +10,7 @@ from homebrew_harness.platforms.contracts import ObjectRef, SourceEvent, digest
 from homebrew_harness.services.protocol import request_key, fingerprint
 from homebrew_harness.services.maintenance_spec import text
 from homebrew_harness.services.action_runtime import start_attempt, finish_attempt
+from ..store import RecordUnavailable
 from .spec import (
     open_questions, validate_plan, validate_proposal, validate_public_questions,
     validate_question_routing,
@@ -49,8 +50,8 @@ class CommunicationStore:
             if conn is not None
             else self.ms.store.runtime.get(SECTIONS[kind], identity)
         )
-        if not value or value["service_id"] != self.id:
-            raise boundary_error(ValueError, "communication_contract", "Communication record belongs to another service.")
+        if not value or value.get("service_id") != self.id:
+            raise boundary_error(RecordUnavailable, "communication_contract", "Communication record belongs to another service.")
         return value
 
     def put(self, conn, kind, value):

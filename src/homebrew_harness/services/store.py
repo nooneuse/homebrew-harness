@@ -10,6 +10,10 @@ from homebrew_harness.storage.durable_runtime import DurableStore
 from .spec import ServiceSpec, SERVICE_ID, WORK_ID, fingerprint, request_key
 
 
+class RecordUnavailable(ValueError):
+    """A referenced record is missing or outside the current service."""
+
+
 class WorkQueueFull(ValueError):
     """The Service cannot admit another outstanding Work yet."""
 
@@ -274,7 +278,7 @@ class ServiceStore:
             raise ValueError("Invalid work reference.")
         value = self.runtime.get("service_work", identity)
         if not value or service_id is not None and value["service_id"] != service_id:
-            raise ValueError("Work item does not belong to this service.")
+            raise RecordUnavailable("Work item does not belong to this service.")
         return value
 
     def page(

@@ -300,6 +300,12 @@ class WorkService:
 
 
 class ServiceControls:
+    def overview(self, *, section="all", cursor=0, limit=20, expected_version=None):
+        """Read current repository facts, optionally pinned to a previously seen version."""
+        return self.query("overview", {
+            "section": section, "cursor": cursor, "limit": limit, "expected_version": expected_version,
+        })
+
     def health(self, *, cursor=0, limit=20, expected_version=None):
         return self.query("ops_health", {
             "cursor": cursor, "limit": limit, "expected_version": expected_version,
