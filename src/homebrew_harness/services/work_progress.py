@@ -8,12 +8,12 @@ from homebrew_harness.storage.work_snapshot import freeze, verify
 from .work_workspaces import run_storage
 
 
-def current(runtime, work):
+def current(runtime, work, conn=None):
     if not runtime.maintenance:
         return None
     reference = work.get("progress_ref")
     record = (
-        runtime.maintenance.store.get("work_progress", reference) if reference else None
+        runtime.maintenance.store.get("work_progress", reference, conn) if reference else None
     )
     if (
         record

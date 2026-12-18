@@ -313,6 +313,16 @@ def commands(parser, *, attach=True):
     decide.add_argument("identity")
     _decision_arguments(decide, "REQUEST_ID")
     decide.add_argument("--revision", type=int, default=0)
+    from .overview import SECTIONS
+
+    overview = actions.add_parser("overview", help="Inspect current work, waits and recent changes.")
+    if attach:
+        overview.add_argument("service_id")
+    overview.add_argument("--section", choices=("all", *SECTIONS), default="all")
+    overview.add_argument("--cursor", type=int, default=0)
+    overview.add_argument("--limit", type=int, default=20)
+    overview.add_argument("--expected-version")
+    overview.add_argument("--json", action="store_true")
     inbox = actions.add_parser("inbox", help="List, decide, or refresh human requests.")
     if attach:
         inbox.add_argument("service_id")
@@ -600,6 +610,11 @@ def _operate_inbox(service, args, *, inbox_snapshot=None, inbox_requests=None):
 
 
 def _render_command(value, args):
+    if args.command == "overview" and not args.json:
+        from .overview import render_text
+
+        print(render_text(value))
+        return
     if (
         args.command == "inbox"
         and args.inbox_command in {None, "list"}
@@ -611,6 +626,9 @@ def _render_command(value, args):
 
 
 def operate(service, args, *, inbox_snapshot=None, inbox_requests=None):
+    if args.command == "overview":
+        return service.overview(section=args.section, cursor=args.cursor, limit=args.limit,
+                                expected_version=args.expected_version)
     if args.command == "inbox":
         return _operate_inbox(service, args, inbox_snapshot=inbox_snapshot, inbox_requests=inbox_requests)
     if args.command == "ops":

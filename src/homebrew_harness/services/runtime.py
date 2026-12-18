@@ -1123,8 +1123,11 @@ class ServiceRuntime:
         business = self.maintenance.requests(work_id) if self.maintenance else []
         return [*business, *native], run_works
 
-    def native_requests(self, work_id=None, *, unavailable=None, timestamps=None):
-        if work_id is not None:
+    def native_requests(self, work_id=None, *, unavailable=None, timestamps=None,
+                        active_works=None, run_states=None):
+        if active_works is not None:
+            works = active_works
+        elif work_id is not None:
             works = [self.store.work(work_id, self.id)]
         elif self.spec.workspace_mode == "isolated":
             works = self.store.active_works(self.id)
@@ -1142,6 +1145,9 @@ class ServiceRuntime:
                 continue
             try:
                 child = self.child_for(work)
+                if run_states is not None:
+                    run = child.run_store.get(run_id)
+                    run_states[run_id] = {k: run.get(k) for k in ("status", "model_blocker")}
                 rows = child.requests.list(target=ExecutionRef("run", run_id))
                 if timestamps is not None:
                     for row in rows:

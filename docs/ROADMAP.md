@@ -45,7 +45,7 @@ The Supervisor will coordinate work across issues and PRs. Specialist agents ret
 ### A · Make the repository observable
 
 - **A1 · Reliable incidents.** Track every blocker independently of display limits. Preserve recurrences, commit diagnosis requests with the incident, distinguish telemetry from changed evidence and link retry outcomes to the original operation.
-- **A2 · Shared read-only view.** Give operators and the Supervisor the same versioned, paginated view of active work, PRs, blockers, recent changes, pending decisions and evidence. Show who is expected to act next, including external CI. Check for missing or misattributed work across page changes, restarts and late results.
+- **A2 · [Shared read-only view](SERVICE_OPERATIONS.md#repository-overview).** Give operators and the Supervisor the same versioned, paginated view of active work, PRs, blockers, recent changes, pending decisions and evidence. Show who is expected to act next, including external CI. Check for missing or misattributed work across page changes, restarts and late results.
 
 ### B · Run the Supervisor on an opt-in repository
 

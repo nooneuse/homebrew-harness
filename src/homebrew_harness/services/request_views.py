@@ -1,25 +1,36 @@
-from homebrew_harness.runtime.limits import current_limits
 """Filter current decision references before returning a bounded cursor page."""
 
 import json
 import time
+from contextlib import nullcontext
+
+from homebrew_harness.runtime.limits import current_limits
+
 from .maintenance_spec import number
 from .store import work_decisions_closed
 
 
-def _project(maintenance, value, work_id):
+def _project(maintenance, value, work_id, conn=None):
     if work_id and value["work_id"] != work_id:
         return None, "different_work"
     store = maintenance.store
+
+    def read(kind, identity, source=store):
+        if conn is not None:
+            return source.get(kind, identity, conn)
+        if kind == "work":
+            return maintenance.runtime.store.work(identity, store.id)
+        return source.get(kind, identity)
+
     if value["kind"] == "delivery_authority":
         if maintenance.delivery is None:
             return None, "delivery_not_configured"
-        action = store.get("actions", value["action_id"])
+        action = read("actions", value["action_id"])
         if action["state"] not in {"awaiting_approval", "queued", "unknown"}:
             return None, "action_no_longer_pending"
         try:
             maintenance.delivery.store.current(
-                store.get("changesets", value["changeset_id"])
+                read("changesets", value["changeset_id"]), conn
             )
         except ValueError:
             return None, "candidate_changed"
@@ -28,8 +39,8 @@ def _project(maintenance, value, work_id):
             return None, "delivery_not_configured"
         delivery = maintenance.delivery.store
         try:
-            row = store.get("changesets", value["changeset_id"])
-            delivery.current(row)
+            row = read("changesets", value["changeset_id"])
+            delivery.current(row, conn)
         except ValueError:
             return None, "candidate_changed"
         if not delivery.information_matches(row, value):
@@ -48,15 +59,15 @@ def _project(maintenance, value, work_id):
         if maintenance.communication is None:
             return None, "communication_not_configured"
         c = maintenance.communication.store
-        discussion = c.get("discussions", value["discussion_id"])
+        discussion = read("discussions", value["discussion_id"], c)
         if value["kind"] == "discussion_requirements" and discussion.get("work_id"):
-            work = maintenance.runtime.store.work(discussion["work_id"], store.id)
+            work = read("work", discussion["work_id"])
             if work_decisions_closed(work):
                 return None, "work_closed"
         if value["basis"] != c.basis(discussion):
             return None, "basis_changed"
-        if value["kind"] == "communication_authority" and c.get(
-            "communication_actions", value["action_id"]
+        if value["kind"] == "communication_authority" and read(
+            "communication_actions", value["action_id"], c
         )["state"] not in {"awaiting_approval", "queued"}:
             return None, "action_no_longer_pending"
         arguments = {
@@ -72,7 +83,7 @@ def _project(maintenance, value, work_id):
             if pending:
                 question = "\n".join(q["text"] for q in pending)
     else:
-        work = maintenance.runtime.store.work(value["work_id"], store.id)
+        work = read("work", value["work_id"])
         if value["kind"] in {"work_authority", "work_information"} and work_decisions_closed(work):
             return None, "work_closed"
         if value["requirements_revision"] != work["requirements_revision"]:
@@ -99,14 +110,14 @@ def _project(maintenance, value, work_id):
             delivery = maintenance.delivery
             if delivery is None:
                 return None, "delivery_not_configured"
-            row = store.get("changesets", value["changeset_id"])
+            row = read("changesets", value["changeset_id"])
             try:
-                delivery.store.current(row)
+                delivery.store.current(row, conn)
             except ValueError:
                 return None, "candidate_changed"
             if (row["state"] != "repair_waiting"
                     or value["candidate"]["plan"] != (row.get("ci_diagnosis") or {}).get("plan")
-                    or (delivery.store.repair_decision(row) or {}).get("id") != value["id"]):
+                    or (delivery.store.repair_decision(row, conn) or {}).get("id") != value["id"]):
                 return None, "repair_changed"
             used, limit = work.get("ci_fix_attempts", 0), delivery.spec["ci_fix_limit"]
             arguments.update(changeset_id=row["id"], repair_attempts={
@@ -137,17 +148,19 @@ def project(maintenance, value, work_id):
     return _project(maintenance, value, work_id)[0]
 
 
-def summary(maintenance):
+def summary(maintenance, *, connection=None, observed=None):
     result = {"actionable": 0, "unavailable": 0, "unavailable_examples": [], "oldest_actionable": None}
     cursor = 0
     while True:
-        with maintenance.store.db.connection() as conn:
+        with nullcontext(connection) if connection is not None else maintenance.store.db.connection() as conn:
             rows = conn.execute(
                 "SELECT rowid,value FROM records WHERE section='service_decisions' AND owner=? AND rowid>? AND json_extract(value,'$.state')='pending' ORDER BY rowid LIMIT 100",
                 ("service:" + maintenance.store.id, cursor)).fetchall()
         for cursor, raw in rows:
             value = json.loads(raw)
-            projected, reason = _project(maintenance, value, None)
+            projected, reason = _project(maintenance, value, None, connection)
+            if observed is not None:
+                observed.append((value, projected, reason))
             if projected and reason is None:
                 result["actionable"] += 1
                 created = value.get("created_at")
