@@ -123,17 +123,23 @@ def failure_fields(error, **context):
     return {"error": type(error).__name__, "error_detail": error_message(error), "error_info": info}
 
 
+_VOLATILE = {"request_id", "platform_request_id", "elapsed_seconds", "preparation_seconds", "queue_seconds"}
+
+
+def failure_message_signature(message):
+    import re
+    for key in _VOLATILE:
+        message = re.sub(r"\b" + key + r"=[^,;)\s]+", key + "=<observed>", message)
+    return message
+
+
 def failure_signature(info):
     """New request IDs and timings do not make the same fault a new incident."""
-    import re
     if not info:
         return None
-    volatile = {"request_id", "platform_request_id", "elapsed_seconds", "preparation_seconds", "queue_seconds"}
-    message = info["message"]
-    for key in volatile:
-        message = re.sub(r"\b" + key + r"=[^,;)\s]+", key + "=<observed>", message)
+    message = failure_message_signature(info["message"])
     return {"type": info["type"], "code": info["code"], "message": message,
-            "details": {k: v for k, v in info["details"].items() if k not in volatile}}
+            "details": {k: v for k, v in info["details"].items() if k not in _VOLATILE}}
 
 
 def failure_record(error, previous=None, **context):

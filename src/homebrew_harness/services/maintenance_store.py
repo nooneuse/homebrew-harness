@@ -15,6 +15,7 @@ from functools import cached_property
 from pathlib import Path
 
 from .protocol import request_key, fingerprint
+from .operations import incidents
 from .maintenance_spec import text, number
 from .store import WorkQueueFull, work_decisions_closed
 
@@ -221,6 +222,8 @@ class MaintenanceStore:
             "next_attempt": 0,
         }
         value.update(service_id=self.id, checkpoint="service:" + self.id)
+        if kind == "incident":
+            value["diagnosis_basis"] = self.get("incidents", target, conn).get("diagnosis_basis", 0)
         self.db._put(conn, "service_jobs_model", identity, value)
         return value
 
@@ -412,7 +415,11 @@ class MaintenanceStore:
                 "upgrade_assessment": "upgrade_plans",
             }[job["kind"]]
             row = self.get(kind, job["target"], conn)
-            if row["revision"] != job["revision"]:
+            if kind == "incidents":
+                if not incidents.matches_revision(row, job):
+                    return
+                row["diagnosis_result_revision"] = row["revision"] + 1
+            elif row["revision"] != job["revision"]:
                 return
             row.update(error=job["error"], revision=row["revision"] + 1)
             if kind == "audits":
@@ -510,10 +517,13 @@ class MaintenanceStore:
             return bool(self._ready_jobs(conn, peek=True))
 
     def _incident_current(self, conn, job):
-        from .operations.incidents import current
-
         target = self.get("incidents", job["target"], conn)
-        return target["revision"] == job["revision"] and current(target, job)
+        return incidents.matches_revision(target, job) and incidents.current(target, job)
+
+    def _save_job_state(self, conn, job):
+        if job["kind"] == "incident":
+            incidents.sync_operation(self, conn, job)
+        return self.put(conn, "jobs", job)
 
     def claim_job(self):
         with self.db.write() as conn:
@@ -522,7 +532,7 @@ class MaintenanceStore:
             for (raw,) in rows:
                 job = json.loads(raw)
                 if job["kind"] == "incident" and not self._incident_current(conn, job):
-                    self.put(conn, "jobs", {**job, "state": "stale"})
+                    self._save_job_state(conn, {**job, "state": "stale"})
                     continue
                 if job["kind"] == "recovery_plan":
                     from .job_contracts import work_context
@@ -558,7 +568,7 @@ class MaintenanceStore:
                 if not continuing and reached(job.get("attempt_limit", self.policy["job_attempts"]), job["attempts"]):
                     job.update(state="failed", error="attempts_exhausted")
                     self.fail_target(conn, job)
-                    self.db._put(conn, "service_jobs_model", job["id"], job)
+                    self._save_job_state(conn, job)
                     continue
                 archive_failure(job)
                 if job["kind"] == "conversation" and job["attempts"] and not continuing:
@@ -570,8 +580,7 @@ class MaintenanceStore:
                     active_seconds=job.get("active_seconds", 0) if continuing else 0,
                     generation=self.header["generation"],
                 )
-                self.db._put(conn, "service_jobs_model", job["id"], job)
-                return job
+                return self._save_job_state(conn, job)
         return None
 
     def job_get(self, identity):
@@ -839,7 +848,7 @@ class MaintenanceStore:
             ):
                 raise ValueError("Job ownership changed.")
             if current["kind"] == "incident" and not self._incident_current(conn, current):
-                return self.put(conn, "jobs", {**current, "state": "stale"})
+                return self._save_job_state(conn, {**current, "state": "stale"})
             if (
                 current["kind"] == "triage" and error is None and yielded_seconds is None
                 and conn.execute(
@@ -858,18 +867,15 @@ class MaintenanceStore:
                     active_seconds=current.get("active_seconds", 0) + yielded_seconds,
                     next_attempt=0,
                 )
-                self.put(conn, "jobs", current)
-                return current
+                return self._save_job_state(conn, current)
             if current.get("pause_requested"):
                 current.update(state="paused", error="job_paused", next_attempt=0)
                 if current["kind"] == "conversation":
                     self.message_state(conn, current, "paused")
-                self.put(conn, "jobs", current)
-                return current
+                return self._save_job_state(conn, current)
             if meta["state"] == "stopping":
                 current.update(state="queued", error="service_stopping", next_attempt=0)
-                self.db._put(conn, "service_jobs_model", job["id"], current)
-                return current
+                return self._save_job_state(conn, current)
             if error is not None:
                 from homebrew_harness.security.data_boundary import redact
                 from homebrew_harness.execution.model_gateway import ModelGatewayError
@@ -929,8 +935,7 @@ class MaintenanceStore:
                     result=result,
                     completed_at=time.time(),
                 )
-            self.db._put(conn, "service_jobs_model", job["id"], current)
-            return current
+            return self._save_job_state(conn, current)
 
     def message_state(self, conn, job, state):
         message = self.get("messages", job["target"], conn)

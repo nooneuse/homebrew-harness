@@ -331,10 +331,16 @@ def apply_audit(store, conn, job, result):
 
 def apply_assessment(store, conn, job, result):
     from .job_contracts import HANDLERS
+    from .operations import incidents
 
     section = HANDLERS[job["kind"]].section
     target = store.get(section, job["target"], conn)
-    if target["revision"] != job["revision"]:
+    if job["kind"] == "incident":
+        if not incidents.matches_revision(target, job):
+            return "stale"
+        target.pop("error", None)
+        target.update(assessment_job_id=job["id"], diagnosis_result_revision=target["revision"] + 1)
+    elif target["revision"] != job["revision"]:
         return "stale"
     target.update(assessment=result, revision=target["revision"] + 1)
     store.put(conn, section, target)

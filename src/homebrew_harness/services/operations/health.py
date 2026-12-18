@@ -182,3 +182,51 @@ def snapshot(runtime):
         "active_run": meta.get("active_run"),
         "active_works": meta.get("active_works", []),
     }
+
+
+def page(runtime, *, cursor=0, limit=20, expected_version=None):
+    """Page the public issue list. Observers and safety checks use snapshot()."""
+    from homebrew_harness.runtime.limits import current_limits
+    from ..protocol import fingerprint, response_size
+
+    if (type(cursor) is not int or cursor < 0
+            or type(limit) is not int or not 1 <= limit <= 100):
+        raise ValueError("Invalid health issue page.")
+    result = snapshot(runtime)
+    issues = result.pop("issues")
+    version = fingerprint(issues)
+    if expected_version is not None and expected_version != version:
+        raise ValueError("Health issues changed between pages; restart at cursor 0.")
+    if cursor > len(issues):
+        raise ValueError("Health issue cursor exceeds the list.")
+    result.update(issue_count=len(issues), issues_version=version, issues=[],
+                  issues_truncated=False, next_cursor=len(issues))
+    budget = current_limits().control_frame_bytes
+    # Reserve room for either the longest cursor or null and a non-empty page.
+    def available():
+        return budget - response_size(runtime.id, result) - 4
+
+    def size(item):
+        return len(json.dumps(item, ensure_ascii=False, allow_nan=False).encode())
+
+    if available() < (size(issues[cursor]) if cursor < len(issues) else 0):
+        # Keep group totals and global readiness even on small control frames.
+        for group in result["communication"].values():
+            group["examples"] = []
+        result["source_count"] = len(result["sources"])
+        result["sources"] = []
+        result["summary_truncated"] = True
+
+    remaining = available()
+    for issue in issues[cursor:cursor + limit]:
+        required = size(issue) + (2 if result["issues"] else 0)
+        if required > remaining:
+            if not result["issues"]:
+                raise ValueError("A single health issue exceeds the control frame limit.")
+            break
+        result["issues"].append(issue)
+        remaining -= required
+    end = cursor + len(result["issues"])
+    result["next_cursor"] = end if end < len(issues) else None
+    result["issues_truncated"] = len(result["issues"]) < len(issues)
+    return result

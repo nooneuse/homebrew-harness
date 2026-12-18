@@ -30,8 +30,9 @@ class Operations:
     def health_snapshot(self):
         return snapshot(self.runtime)
 
-    def get(self, identity):
-        row = self.store.runtime.get("service_operations", identity)
+    def get(self, identity, conn=None):
+        row = (self.store.db._get(conn, "service_operations", identity)
+               if conn is not None else self.store.runtime.get("service_operations", identity))
         if not row or row["service_id"] != self.runtime.id:
             raise ValueError("Unknown service operation.")
         return row
@@ -48,7 +49,10 @@ class Operations:
     def update(self, row, **changes):
         with self.store.db.write() as conn:
             self.store.guard(conn, self.runtime.header)
-            value = self.get(row["id"])
+            value = self.get(row["id"], conn)
+            if row["kind"] == "diagnose" and value["revision"] != row["revision"]:
+                # Job settlement already committed a newer receipt.
+                return value
             value.update(changes, revision=value["revision"] + 1)
             return self.put(conn, value)
 
@@ -78,16 +82,23 @@ class Operations:
                 and meta.get("operations_phase") != "parked"
             ):
                 raise ValueError("Park service writers before this operation.")
+            if kind == "diagnose":
+                target = self.store.db._get(conn, "service_incidents", payload["id"])
+                if not target or target["service_id"] != self.runtime.id:
+                    raise ValueError("Unknown service incident.")
+                return self._queue(conn, identity, kind, payload,
+                                   diagnosis_basis=target.get("diagnosis_basis", 0))
             return self._queue(conn, identity, kind, payload)
 
         return self.store.command(
             self.runtime.header, "ops_" + kind, payload, request_id, accept
         )
 
-    def _queue(self, conn, identity, kind, payload):
+    def _queue(self, conn, identity, kind, payload, **fields):
         return self.put(
             conn,
             {
+                **fields,
                 "id": identity,
                 "kind": kind,
                 "payload": payload,
@@ -159,6 +170,7 @@ class Operations:
             raw = conn.execute(
                 "SELECT value FROM records WHERE section='service_operations' AND owner=? "
                 "AND json_extract(value,'$.state') IN ('queued','running') "
+                "AND json_extract(value,'$.waiting_job_id') IS NULL "
                 "AND coalesce(json_extract(value,'$.eligible_at'),0)<=? "
                 "AND NOT (? AND json_extract(value,'$.kind')='audit') "
                 "ORDER BY CASE json_extract(value,'$.kind') WHEN 'quiesce' THEN 0 ELSE 1 END,rowid LIMIT 1",
@@ -409,6 +421,8 @@ class Operations:
             )
             if job["state"] == "completed":
                 return {"job_id": job["id"], "assessment": job["result"]}
+            if kind == "incident":
+                job["operation_id"] = row["id"]
             if kind == "incident" and (
                 job["state"] == "stale"
                 or (job["state"] == "running"
@@ -416,6 +430,8 @@ class Operations:
             ):
                 # The maintenance worker may already have reclaimed the job
                 # after restart. Leave its attempt and receipt intact.
+                ms.put(conn, "jobs", job)
+                incidents.sync_operation(ms, conn, job)
                 return {"job_id": job["id"], "state": job["state"]}
             if ms.policy["job_attempts"] is not None and job["attempts"] >= ms.policy["job_attempts"]:
                 raise ValueError("Operations reasoning attempts exhausted.")

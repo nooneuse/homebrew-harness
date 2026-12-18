@@ -216,11 +216,14 @@ class IncidentTests(unittest.TestCase):
                 self.store.job(conn, "incident", target["id"], target["revision"], {},
                                queued["id"] + ":incident")
             claimed = self.store.claim_job()
-        operation, = self.wait_diagnoses(1)
+        operation = eventually(lambda: next((op for op in self.diagnoses()
+                                             if op.get("waiting_job_id")), None), 5)
+        self.assertEqual(operation["state"], "running")
         self.assertEqual(operation["result"], {"job_id": claimed["id"], "state": "running"})
-        self.assertEqual(self.store.job_get(claimed["id"]), claimed)
+        self.assertEqual(self.store.job_get(claimed["id"]), {**claimed, "operation_id": queued["id"]})
         self.assertFalse(self.peer.models)
         self.store.finish(claimed, {"text": "Reclaimed."})
+        self.assertEqual(self.wait_diagnoses(1)[0]["result"]["assessment"]["text"], "Reclaimed.")
         self.assertEqual(self.incidents()[0]["assessment"]["text"], "Reclaimed.")
 
     def test_queued_diagnosis_survives_service_restart(self):
@@ -267,3 +270,211 @@ class IncidentTests(unittest.TestCase):
         self.assertEqual([r["state"] for r in self.records("jobs_model")], ["stale", "stale"])
         self.assertNotIn("error", self.incidents()[0])
         self.assertFalse(self.peer.models)
+
+    def test_telemetry_updates_preserve_inflight_assessment_and_record_revision(self):
+        self.open_service(True)
+        self.peer.hold = threading.Event()
+        self.peer.proposals = [{"text": "Still current."}]
+        try:
+            self.observe({**self.issue, "occurrences": 1})
+            eventually(lambda: self.peer.models, 5)
+            self.observe({**self.issue, "occurrences": 2, "next_attempt": 42, "last_progress_at": 3})
+            self.assertEqual(self.incidents()[0]["revision"], 1)
+        finally:
+            self.peer.hold.set()
+        self.wait_diagnoses(1)
+        current, = self.incidents()
+        self.assertEqual(current["issue"]["occurrences"], 2)
+        self.assertEqual(current["assessment"]["text"], "Still current.")
+        self.assertEqual(len(self.peer.models), 1)
+
+    def test_retry_after_telemetry_refresh_settles_the_original_operation(self):
+        from homebrew_harness.services.agent import ServiceAgent
+
+        self.open_service(True)
+        with patch.object(ServiceAgent, "run", side_effect=[ValueError("temporary"), {"text": "OK"}]) as run:
+            self.observe({**self.issue, "occurrences": 1})
+            eventually(lambda: self.diagnoses()[0].get("waiting_job_id"), 5)
+            self.observe({**self.issue, "occurrences": 2, "next_attempt": 123})
+            op, = self.wait_diagnoses(1)
+        self.assertEqual(run.call_count, 2)
+        self.assertNotIn("waiting_job_id", op)
+        self.assertIsNone(op["error"])
+        self.assertEqual(op["result"]["assessment"], {"text": "OK"})
+        self.assertEqual(op["result"]["job_id"], self.incidents()[0]["assessment_job_id"])
+
+    def test_changed_evidence_keeps_previous_assessment_and_diagnoses_new_basis_once(self):
+        self.open_service(True)
+        self.peer.proposals = [{"text": "Old."}, {"text": "New."}]
+        self.observe({**self.issue, "message": "A"})
+        first, = self.wait_diagnoses(1)
+        changed = {**self.issue, "message": "B"}
+        with self.hold_claims():
+            self.observe(changed)
+            self.observe(changed)
+            incident, = self.incidents()
+            self.assertEqual(incident["id"], first["payload"]["id"])
+            self.assertNotIn("assessment", incident)
+            self.assertEqual(incident["previous_assessment"]["assessment"], {"text": "Old."})
+            self.assertEqual(incident["previous_assessment"]["issue"]["message"], "A")
+        self.wait_diagnoses(2)
+        self.assertEqual(self.incidents()[0]["assessment"], {"text": "New."})
+        self.assertEqual(len(self.peer.models), 2)
+
+    def test_evidence_round_trip_skips_obsolete_queued_diagnoses(self):
+        self.open_service(True)
+        self.peer.proposals = [{"text": "Final A."}]
+        with self.hold_claims():
+            for message in ("A", "B", "A"):
+                self.observe({**self.issue, "message": message})
+        rows = self.wait_diagnoses(3)
+        self.assertEqual(sum(r["result"]["state"] == "stale" for r in rows), 2)
+        self.assertEqual(len(self.peer.models), 1)
+        self.assertEqual(self.incidents()[0]["assessment"], {"text": "Final A."})
+
+    def test_enabling_diagnoses_repairs_a_null_dispatch_marker_once(self):
+        self.open_service()
+        self.observe(self.issue)
+        incident, = self.incidents()
+        self.assertFalse(self.diagnoses())
+        with self.store.db.write() as conn:
+            self.store.put(conn, "incidents", {**incident, "diagnosis_operation_id": None})
+        self.peer.proposals = [{"text": "Enabled."}]
+        with patch.dict(self.manager.spec, diagnose_incidents=True):
+            self.observe(self.issue)
+            self.observe(self.issue)
+            self.wait_diagnoses(1)
+        self.assertEqual(len(self.peer.models), 1)
+
+    def test_remote_health_pages_every_blocker_and_rejects_a_changed_page(self):
+        from homebrew_harness import RemoteService
+        from homebrew_harness.cli import parser
+        from homebrew_harness.contracts import SDKError
+        from homebrew_harness.services.cli import operate
+        from homebrew_harness.services.protocol import response_size
+
+        self.open_service()
+        self.service.pause("all")
+        store = self.store.communication
+        rows = []
+        with store.db.write() as conn:
+            for n in range(1, 181):
+                subject = ObjectRef("github", "primary", "example/project", "issue", str(n), n)
+                row = store.new_discussion(subject.data(), "project")
+                row.update(state="blocked", error_detail="维护任务暂时失败，等待人工确认。" * 32)
+                rows.append(store.put(conn, "discussions", row))
+        self.manager.observe()
+        self.assertEqual(len(self.incidents()), len(rows))
+        with RemoteService.from_root(self.control, control=True) as remote:
+            health = remote.health()
+            self.assertTrue(health["issues_truncated"])
+            self.assertEqual(health["issue_count"], 180)
+            self.assertEqual(health["next_cursor"], 20)
+            version = health["issues_version"]
+            args = parser().parse_args([
+                "service", "ops", self.service.id, "health", "--cursor", "20",
+                "--limit", "1", "--expected-version", version,
+            ])
+            self.assertEqual(operate(remote, args)["issues"][0]["target"], rows[20]["id"])
+            seen = []
+            cursor = 0
+            while cursor is not None:
+                page = remote.health(cursor=cursor, limit=100, expected_version=version)
+                self.assertLessEqual(response_size(self.service.id, page), 256 * 1024)
+                seen.extend(i["target"] for i in page["issues"])
+                cursor = page["next_cursor"]
+            self.assertCountEqual(seen, [row["id"] for row in rows])
+            with store.db.write() as conn:
+                store.put(conn, "discussions", {**rows[-1], "state": "paused"})
+            with self.assertRaisesRegex(SDKError, "changed between pages"):
+                remote.health(cursor=20, expected_version=version)
+            self.assertEqual(remote.health()["issue_count"], 179)
+        self.assertFalse(self.peer.models)
+
+    def test_health_page_respects_bytes_even_before_the_requested_limit(self):
+        from homebrew_harness.runtime.limits import limits_scope
+        from homebrew_harness.services.operations import health
+        from homebrew_harness.services.protocol import response_size
+
+        self.open_service()
+        source = self.service.health()
+        source["issues"] = [{**self.issue, "target": str(n), "message": "错误" * 500} for n in range(20)]
+        with limits_scope({"control_frame_bytes": 16384}), patch.object(
+            health, "snapshot", side_effect=lambda _: dict(source)
+        ):
+            result = health.page(self.service.runtime)
+            self.assertLessEqual(response_size(self.service.id, result), 16384)
+            self.assertTrue(0 < result["next_cursor"] < 20)
+            self.assertEqual(result["next_cursor"], len(result["issues"]))
+            for args in ({"cursor": True}, {"limit": 0}, {"cursor": 21}, {"limit": 101}):
+                with self.assertRaises(ValueError):
+                    health.page(self.service.runtime, **args)
+            source["sources"] = [{"reason": "x" * 20000}]
+            compact = health.page(self.service.runtime)
+            self.assertEqual(compact["source_count"], 1)
+            self.assertTrue(compact["summary_truncated"])
+            self.assertTrue(compact["issues"])
+            self.assertLessEqual(response_size(self.service.id, compact), 16384)
+
+    def test_transient_request_ids_do_not_trigger_new_diagnoses(self):
+        self.open_service(True)
+        self.peer.proposals = [{"text": "Forbidden."}, {"text": "Rate limited."}]
+        issue = {**self.issue, "code": "handoff_failed"}
+        self.observe({**issue, "message": "status_code=403, platform_request_id=first"})
+        self.wait_diagnoses(1)
+        self.observe({**issue, "message": "status_code=403, platform_request_id=second"})
+        self.assertEqual(len(self.diagnoses()), 1)
+        self.assertIn("second", self.incidents()[0]["issue"]["message"])
+        self.observe({**issue, "message": "status_code=429, platform_request_id=third"})
+        self.wait_diagnoses(2)
+        self.assertEqual(self.incidents()[0]["assessment"]["text"], "Rate limited.")
+
+    def test_terminal_retry_failure_is_visible_on_original_operation(self):
+        from homebrew_harness.services.agent import ServiceAgent
+
+        self.open_service(True)
+        with patch.object(ServiceAgent, "run", side_effect=[ValueError("temporary"), OSError()]):
+            self.observe(self.issue)
+            op = eventually(lambda: next((row for row in self.diagnoses()
+                                         if row["state"] == "blocked"), None), 10)
+        self.assertNotIn("waiting_job_id", op)
+        self.assertEqual(op["result"]["state"], "failed")
+        job = self.store.job_get(op["result"]["job_id"])
+        self.assertEqual(job["attempts"], 2)
+        self.assertEqual(op["error"], job["error"])
+        self.assertEqual(self.incidents()[0]["error"], job["error"])
+
+    def test_restart_resumes_maintenance_retry_without_reexecuting_operation(self):
+        from homebrew_harness.services.agent import ServiceAgent
+
+        self.open_service(True)
+        self.service.pause("all")
+        with patch.object(ServiceAgent, "run", side_effect=[ValueError("temporary"), {"text": "Done."}]) as run:
+            self.observe(self.issue)
+            job_id = eventually(lambda: self.diagnoses()[0].get("waiting_job_id"), 5)
+            self.service.stop()
+            self.assertTrue(self.service.wait_closed(10))
+            with patch.object(operations, "snapshot", return_value={"issues": [self.issue]}):
+                self.service = self.host.services.start(identity=self.service.id)
+                self.addCleanup(self.service.wait_closed, 10)
+                self.addCleanup(self.service.stop)
+                final, = self.wait_diagnoses(1)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(final["result"]["job_id"], job_id)
+        self.assertEqual(final["result"]["assessment"], {"text": "Done."})
+
+    def test_late_retry_must_not_replace_newer_manual_assessment(self):
+        self.open_service()
+        self.service.pause("all")
+        self.observe(self.issue)
+        incident, = self.incidents()
+        with self.store.db.write() as conn:
+            self.store.job(conn, "incident", incident["id"], incident["revision"], {}, "old")
+        old = self.store.claim_job()
+        self.peer.proposals = [{"text": "New manual assessment."}]
+        self.service.diagnose(incident["id"])
+        self.wait_diagnoses(1)
+        self.observe({**self.issue, "occurrences": 2})
+        finished = self.store.finish(old, result={"text": "Outdated."})
+        self.assertEqual(finished["state"], "stale")
+        self.assertEqual(self.incidents()[0]["assessment"]["text"], "New manual assessment.")

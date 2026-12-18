@@ -300,8 +300,10 @@ class WorkService:
 
 
 class ServiceControls:
-    def health(self):
-        return self.query("ops_health")
+    def health(self, *, cursor=0, limit=20, expected_version=None):
+        return self.query("ops_health", {
+            "cursor": cursor, "limit": limit, "expected_version": expected_version,
+        })
 
     def models(self):
         return self.query("service_models")
