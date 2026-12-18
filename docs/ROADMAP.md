@@ -38,14 +38,21 @@ Guide users through configuration and review in conversation. Show recent delive
 
 **Check** that a first-time user can set up hosting, understand a blocker, answer a question and confirm that work resumed without knowing internal record types.
 
-## Repository Supervisor · A parallel track for phases 3 and 4
+## Repository Supervisor · A two-stage plan alongside phases 3 and 4
 
-The proposed Supervisor coordinates work across issues and PRs. The runtime owns permissions, resource limits, durable execution and receipts. Existing agents retain their specialist decisions. Ordinary authorized work must keep moving with supervision disabled.
+The Supervisor will coordinate work across issues and PRs. Specialist agents retain their own decisions. The runtime enforces scope, permissions, resources and receipts. Routine authorized work must keep moving with supervision disabled. We will use local replay and a test repository to evaluate changes without maintaining a second live scheduling system.
 
-1. **S1 · Reliable observation.** S1.1 separates display samples from incident detection, preserves each recurrence and records diagnosis requests atomically. S1.2 provides paginated, versioned read-only views of blockers, recent changes, evidence and who is expected to act. Verify that a list longer than one page, a restart and a late result cannot lose or misattribute a blocker.
-2. **S2 · Shadow evaluation.** Replay recorded situations, then compare live suggestions with the existing policy and a simple grouping baseline. Keep suggestions, queues and budgets separate. A shadow run must leave scheduling, approvals and notifications unchanged. Aim for zero Supervisor calls over 24 hours without new evidence or a due check.
-3. **S3 · Delegate one decision at a time.** Start with opt-in diagnosis dispatch. Allow requests for internal diagnosis or a later check. Give each decision one owner and recheck current evidence and authority before acting. Switching back must avoid duplicate actions and missed alerts.
-4. **S4 · Long-running supervision.** Evaluate coordination across tasks, recovery planning and grouping questions for maintainers. Wake on material changes or scheduled checks and reconcile missed work locally. Retire an earlier policy only after demonstrating better outcomes over sustained runs. Preserve human control over project direction and expanded authority.
+### A · Make the repository observable
+
+- **A1 · Reliable incidents.** Track every blocker independently of display limits. Preserve recurrences, commit diagnosis requests with the incident, distinguish telemetry from changed evidence and link retry outcomes to the original operation.
+- **A2 · Shared read-only view.** Give operators and the Supervisor the same versioned, paginated view of active work, PRs, blockers, recent changes, pending decisions and evidence. Show who is expected to act next, including external CI. Check for missing or misattributed work across page changes, restarts and late results.
+
+### B · Run the Supervisor on an opt-in repository
+
+- **B1 · Wake and remember.** Wake on material changes or a due `next_check_at`. Persist the consumed position and a short watch list with reasons, evidence references and conditions for review. Revalidate notes against current facts. Reconcile missed work locally. Target zero Supervisor calls over 24 hours without new evidence or a due check.
+- **B2 · Coordinate through scoped tools.** Request internal diagnoses and recovery plans, suggest ordering or temporary deferrals and group questions into a briefing with separate links to each decision. Expiring deferrals carry their owner and reason. The Supervisor may withdraw only its own constraints. Preserve user pauses, approval boundaries and human decisions about project direction.
+- **B3 · Verify locally.** A planned `dry-run` previews actions and evidence through the same reasoning path without dispatching work, changing live memory, advancing the live cursor or sending notifications. Replay conflicts, independent edits to the same file, stale evidence, restarts, authority changes and recovery. Check idle cost and confirm resolved work stops waking the model.
+- **B4 · Try it on a test repository.** Enable coordination explicitly. Check current versions and permissions before executing a proposal and keep a single owner for each decision. Compare intervention counts, time stalled and total tokens per completed task. Retire replaced policy code after sustained improvement.
 
 ## Measuring progress
 
