@@ -4,6 +4,7 @@ import json
 
 
 def progress(conn, service_id, now, communication):
+    blockers = []
     groups = {name: {"count": 0, "examples": []} for name in (
         "queued", "retrying", "waiting_participant", "waiting_operator", "blocked",
     )}
@@ -11,10 +12,14 @@ def progress(conn, service_id, now, communication):
     def record(group, identity, state, last, *, since=None, **fields):
         bucket = groups[group]
         bucket["count"] += 1
+        if group != "blocked" and len(bucket["examples"]) >= 10:
+            return
+        item = {"discussion_id": identity, "state": state, "last_progress_at": last, **fields}
+        if since is not None:
+            item["queue_seconds"] = max(0, now - since)
+        if group == "blocked":
+            blockers.append(item)
         if len(bucket["examples"]) < 10:
-            item = {"discussion_id": identity, "state": state, "last_progress_at": last, **fields}
-            if since is not None:
-                item["queue_seconds"] = max(0, now - since)
             bucket["examples"].append(item)
 
     owner = "service:" + service_id
@@ -73,4 +78,4 @@ def progress(conn, service_id, now, communication):
             record("retrying", did, state, last, occurrences=attempts, next_attempt=retry, message=reason)
         elif state in {"waiting_participant", "waiting_operator"} and did not in active:
             record(state, did, state, last)
-    return groups
+    return groups, blockers

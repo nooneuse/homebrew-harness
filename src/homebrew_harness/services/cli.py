@@ -192,7 +192,9 @@ def commands(parser, *, attach=True):
             item.add_argument("identity")
         if name == "upgrade-prepare":
             item.add_argument("alias")
-        if name in {"read", "list"}:
+        if name == "health":
+            item.add_argument("--expected-version")
+        if name in {"read", "list", "health"}:
             item.add_argument(
                 "--offset" if name == "read" else "--cursor", type=int, default=0
             )
@@ -614,7 +616,8 @@ def operate(service, args, *, inbox_snapshot=None, inbox_requests=None):
     if args.command == "ops":
         op = args.ops_command
         if op == "health":
-            return service.health()
+            return service.health(cursor=args.cursor, limit=args.limit,
+                                  expected_version=args.expected_version)
         if op == "list":
             return service.operations(cursor=args.cursor, limit=args.limit)
         if op == "show":

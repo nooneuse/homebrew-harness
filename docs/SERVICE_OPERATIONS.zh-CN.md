@@ -23,7 +23,26 @@ homebrew-harness service ops SERVICE_ID read OPERATION_ID --offset 0 --limit 400
 
 健康区分存活、执行就绪、等待操作者和进展事实，提供 worker 错误、来源采集位置、工作/请求/动作计数、心跳时龄、磁盘空间，以及未确定交付或工作区同步。健康查询不调用模型。
 
-异常保留身份和解决状态。可选诊断使用既有模型接入和 service-incident-triage Skill，产生解释及复验建议。模型文字不会授权恢复。
+沟通进度每组最多展示十条示例，内部巡检检查全部故障。对外的 `health` 查询返回总数 `issue_count` 和一页 `issues`，默认每页 20 条，最多 100 条。受响应字节上限影响，实际条数可能更少。`issues_truncated` 表示本页未包含所有故障。`summary_truncated` 为真时，部分示例和来源详情已省略。
+
+沿 `next_cursor` 继续读取，直到它为 null。用首页的 `issues_version` 作为 `expected_version`，可检测翻页期间故障列表的变化。版本不匹配时从零开始重新读取。心跳时龄等摘要字段独立刷新。
+
+```python
+page = service.health()
+version = page["issues_version"]
+issues = list(page["issues"])
+while page["next_cursor"] is not None:
+    page = service.health(cursor=page["next_cursor"], expected_version=version)
+    issues.extend(page["issues"])
+```
+
+命令行支持 `health --cursor N --limit 20 --expected-version VERSION`，使用上一页返回的游标和版本。
+
+### 故障诊断
+
+同一次故障在巡检确认恢复前保留 ID，复发时分配新 ID。重试次数和时间戳变化会更新记录版本，仍允许在途诊断提交。错误信息或候选版本等证据变化时，最近一次结论连同证据和任务引用移入 `previous_assessment`。旧证据对应的迟到结果标记为 `stale`。
+
+自动诊断默认关闭。启用仓库维护和 `diagnose_incidents` 时，每版证据在记录故障的事务中派发一次诊断。对仍未恢复、尚无诊断且缺少派发回执的故障，巡检会补派。重启后可继续执行。维护任务重试期间，操作保持 `running`，由 `waiting_job_id` 指向该任务。最终结果更新同一操作，使用诊断结论前可通过 `result.state` 检查是否过期。诊断使用既有模型接入和 `service-incident-triage` Skill，模型文字不会授权恢复。
 
 操作使用 queued、running、completed、blocked 状态和稳定 request_id。准备操作的完成可能只表示已产生独立审查任务，需要继续查询对应 job/audit。列表提供摘要，长计划通过分页记录读取。
 

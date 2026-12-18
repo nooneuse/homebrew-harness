@@ -1,7 +1,7 @@
 """Registered host commands; operation payloads never grant model permissions."""
 
 from homebrew_harness.services.protocol import OPERATIONS_COMMANDS
-from .health import snapshot
+from .health import page
 
 
 def dispatch(manager, method, payload, request_id):
@@ -20,7 +20,7 @@ def dispatch(manager, method, payload, request_id):
     if method == "ops_audit" and type(payload.get("force", False)) is not bool:
         raise ValueError("Audit force must be a boolean.")
     if method == "ops_health":
-        return snapshot(manager.runtime)
+        return page(manager.runtime, **payload)
     if method == "ops_list":
         return manager.page(**payload)
     if method == "ops_get":

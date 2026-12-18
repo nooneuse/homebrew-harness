@@ -38,6 +38,22 @@ Guide users through configuration and review in conversation. Show recent delive
 
 **Check** that a first-time user can set up hosting, understand a blocker, answer a question and confirm that work resumed without knowing internal record types.
 
+## Repository Supervisor · A two-stage plan alongside phases 3 and 4
+
+The Supervisor will coordinate work across issues and PRs. Specialist agents retain their own decisions. The runtime enforces scope, permissions, resources and receipts. Routine authorized work must keep moving with supervision disabled. We will use local replay and a test repository to evaluate changes without maintaining a second live scheduling system.
+
+### A · Make the repository observable
+
+- **A1 · Reliable incidents.** Track every blocker independently of display limits. Preserve recurrences, commit diagnosis requests with the incident, distinguish telemetry from changed evidence and link retry outcomes to the original operation.
+- **A2 · Shared read-only view.** Give operators and the Supervisor the same versioned, paginated view of active work, PRs, blockers, recent changes, pending decisions and evidence. Show who is expected to act next, including external CI. Check for missing or misattributed work across page changes, restarts and late results.
+
+### B · Run the Supervisor on an opt-in repository
+
+- **B1 · Wake and remember.** Wake on material changes or a due `next_check_at`. Persist the consumed position and a short watch list with reasons, evidence references and conditions for review. Revalidate notes against current facts. Reconcile missed work locally. Target zero Supervisor calls over 24 hours without new evidence or a due check.
+- **B2 · Coordinate through scoped tools.** Request internal diagnoses and recovery plans, suggest ordering or temporary deferrals and group questions into a briefing with separate links to each decision. Expiring deferrals carry their owner and reason. The Supervisor may withdraw only its own constraints. Preserve user pauses, approval boundaries and human decisions about project direction.
+- **B3 · Verify locally.** A planned `dry-run` previews actions and evidence through the same reasoning path without dispatching work, changing live memory, advancing the live cursor or sending notifications. Replay conflicts, independent edits to the same file, stale evidence, restarts, authority changes and recovery. Check idle cost and confirm resolved work stops waking the model.
+- **B4 · Try it on a test repository.** Enable coordination explicitly. Check current versions and permissions before executing a proposal and keep a single owner for each decision. Compare intervention counts, time stalled and total tokens per completed task. Retire replaced policy code after sustained improvement.
+
 ## Measuring progress
 
 Hold the repository, task set and authorization policy constant. Track the share completed without intervention, interventions per issue, total tokens per delivered PR, time stalled by failures and tool call failure rate. Separate external waits from failures, include retry and failure costs, and flag missing usage data.

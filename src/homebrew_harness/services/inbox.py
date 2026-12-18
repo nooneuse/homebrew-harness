@@ -10,7 +10,7 @@ from homebrew_harness.security.data_boundary import redact
 
 from . import request_views
 from .maintenance_spec import text
-from .protocol import VERSION, fingerprint, request_key
+from .protocol import VERSION, fingerprint, request_key, response_size as _response_size
 
 EXACT_TOKEN = re.compile(r"([^:]+):([0-9]+)")
 _REPLAY_SECTION = "service_inbox_decisions"
@@ -35,10 +35,6 @@ TITLES = {
 
 def _encoded_size(value):
     return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
-
-
-def _response_size(service_id, result):
-    return _encoded_size({"version": VERSION, "service_id": service_id, "ok": True, "result": result})
 
 
 def bounded_requests(service_id, requests):

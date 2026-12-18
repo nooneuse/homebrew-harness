@@ -42,7 +42,7 @@ MAINTENANCE_QUERIES = {
     "report_inbox": {"context", "cursor", "limit"},
 }
 OPERATIONS_QUERIES = {
-    "ops_health": set(),
+    "ops_health": {"cursor", "limit", "expected_version"},
     "ops_list": {"cursor", "limit"},
     "ops_get": {"id"},
     "ops_read": {"id", "offset", "limit"},
@@ -201,6 +201,11 @@ def validate_envelope(value):
         raise ValueError("Invalid control request_id.")
     if value["method"] in COMMAND_METHODS and request_id is None:
         raise ValueError("Control commands require a stable request_id.")
+
+
+def response_size(service_id, result):
+    envelope = {"version": VERSION, "service_id": service_id, "ok": True, "result": result}
+    return len(json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode())
 
 
 def fingerprint(value):

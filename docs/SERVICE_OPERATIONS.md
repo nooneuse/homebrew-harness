@@ -46,7 +46,26 @@ homebrew-harness service ops SERVICE_ID read OPERATION_ID --offset 0 --limit 400
 
 Health separates service liveness, execution readiness, pending operator decisions and progress facts. It includes worker errors, source collection positions, work/request/action counts, heartbeat age, disk space and unresolved delivery or workspace synchronization. Ordinary approval waiting is visible as a waiting state. Health queries make no model calls.
 
-Incidents retain their identity and resolution. Optional incident diagnosis uses the existing model connection and `service-incident-triage` skill, producing an assessment and proposed verification. Model text grants no recovery authority.
+Communication progress shows up to ten examples per group. Internal observation checks all issues. The public `health` query returns the total `issue_count` and a page of `issues` (default 20, maximum 100). A page may contain fewer entries to fit the control response. `issues_truncated` indicates that this page omits some issues. If `summary_truncated` is true, secondary examples and source details were omitted to fit the response.
+
+Follow `next_cursor` until it is null. Pass the first page’s `issues_version` as `expected_version` to detect changes to the issue list. Restart at zero on a mismatch. Heartbeat age and other summary fields refresh independently.
+
+```python
+page = service.health()
+version = page["issues_version"]
+issues = list(page["issues"])
+while page["next_cursor"] is not None:
+    page = service.health(cursor=page["next_cursor"], expected_version=version)
+    issues.extend(page["issues"])
+```
+
+The CLI accepts `health --cursor N --limit 20 --expected-version VERSION`. Use the cursor and version returned by the previous query.
+
+### Incident diagnosis
+
+Each occurrence keeps its ID until observed recovery. A recurrence gets a new ID. A retry count or timestamp can advance the record revision without invalidating a diagnosis. When evidence such as the error message or candidate changes, the last assessment moves to `previous_assessment` with its evidence and job reference. A late result for superseded evidence is marked `stale`.
+
+Automatic diagnosis is off by default. With repository maintenance and `diagnose_incidents` enabled, observation queues one diagnosis per evidence version in the incident transaction. This includes still-open, undiagnosed incidents without a dispatch receipt. The service can resume the operation after restart. While a maintenance job retries, the operation stays `running` with `waiting_job_id`. The final job outcome updates the same operation. Check `result.state` for a stale outcome before using an assessment. Diagnosis uses the existing model connection and `service-incident-triage` skill. Model text grants no recovery authority.
 
 Operations progress through queued, running, completed or blocked. Stable request IDs retain acceptance receipts. A completed preparation operation may reference an independent audit/model job; inspect that referenced job for its final result. Lists return summaries, and long plans use paginated record reads.
 
