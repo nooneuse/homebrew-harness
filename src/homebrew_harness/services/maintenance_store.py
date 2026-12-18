@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .protocol import request_key, fingerprint
 from .operations import incidents
+from . import supervisor
 from .maintenance_spec import text, number
 from .store import RecordUnavailable, WorkQueueFull, work_decisions_closed
 
@@ -391,6 +392,9 @@ class MaintenanceStore:
             )
 
     def fail_target(self, conn, job):
+        if job["kind"] == "supervisor":
+            # The failed job is visible through supervisor_status and retry_job.
+            return
         if job["kind"] == "integration_assessment":
             from .delivery.periodic import fail
 
@@ -531,6 +535,12 @@ class MaintenanceStore:
             rows = self._ready_jobs(conn)
             for (raw,) in rows:
                 job = json.loads(raw)
+                if job["kind"] == "supervisor":
+                    if not supervisor.current(self, conn, job):
+                        self._save_job_state(conn, {**job, "state": "stale"})
+                        continue
+                    if not supervisor.sampled_this_generation(self, conn):
+                        continue
                 if job["kind"] == "incident" and not self._incident_current(conn, job):
                     self._save_job_state(conn, {**job, "state": "stale"})
                     continue
@@ -847,6 +857,8 @@ class MaintenanceStore:
                 or current["generation"] != self.header["generation"]
             ):
                 raise ValueError("Job ownership changed.")
+            if current["kind"] == "supervisor" and not supervisor.current(self, conn, current):
+                return self._save_job_state(conn, {**current, "state": "stale"})
             if current["kind"] == "incident" and not self._incident_current(conn, current):
                 return self._save_job_state(conn, {**current, "state": "stale"})
             if (

@@ -98,6 +98,7 @@ class ServiceAgent:
         self.model_control = ServiceModels(self)
         for alias in {
             runtime.spec.operations.get("audit_model"),
+            runtime.spec.operations.get("supervisor_model"),
             (runtime.spec.delivery or {}).get("review_model"),
             (runtime.spec.communication or {}).get("model_profile"),
             (runtime.spec.communication or {}).get("review_model"),
@@ -138,6 +139,13 @@ class ServiceAgent:
                 properties[name] = {
                     key: item for key, item in value.items() if key != "pattern"
                 }
+            if self.job and self.job["kind"] == "supervisor" and function.get("name") == "service_read":
+                from .supervisor import SECTIONS
+
+                function["description"] = "Read a frozen Supervisor section. Continue with next_offset and expected_version."
+                properties["kind"] = {"type": "string", "enum": ["overview"]}
+                properties["identity"] = {"type": "string", "enum": list(SECTIONS)}
+                function["parameters"]["required"] = ["kind", "identity"]
             if self.job and self.job["kind"] == "discussion" and function.get("name") == "service_propose":
                 stage = getattr(self, "stage", None)
                 if stage != "reply":
@@ -1128,6 +1136,7 @@ class ServiceAgent:
             model_attempt_hook=self.model_attempt,
             yield_after_checkpoint=yield_after_checkpoint if self.yield_requested else None,
             stop_event=self.stop,
+            strict_tool_allowlist=kind == "supervisor",
             tool_allowlist=frozenset(
                 {"service_read", "service_propose", "load_skill", "compact"}
             )

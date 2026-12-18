@@ -28,6 +28,8 @@ def validate(raw):
         "git_executable": None,
         "upgrade_candidates": {},
         "diagnose_incidents": False,
+        "supervisor": False,
+        "supervisor_model": None,
     }
     if not isinstance(raw, dict) or set(raw) - set(defaults):
         raise ValueError("Invalid service operations policy.")
@@ -37,6 +39,10 @@ def validate(raw):
         or type(value["diagnose_incidents"]) is not bool
     ):
         raise ValueError("Invalid operations mode or diagnosis policy.")
+    model = value["supervisor_model"]
+    if type(value["supervisor"]) is not bool or (model is not None and (
+            not value["supervisor"] or not isinstance(model, str) or not model.strip())):
+        raise ValueError("Choose a Boolean supervisor and an optional enabled supervisor_model profile.")
     for name, lo, hi in (
         ("operation_seconds", 1, 3600),
         ("health_seconds", 0.1, 60),

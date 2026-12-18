@@ -74,6 +74,27 @@ while page["next_cursor"] is not None:
 
 Keep the section fixed and pass the first version with every nonzero cursor. The CLI prints continuation flags. Pages default to 20 items, allow up to 100 and may be shorter to fit the control frame. `details_omitted` flags an abbreviated item. Discard partial results and restart at zero on a version mismatch, including after a service restart. A page reads one Service database snapshot and samples child Run stores independently. The version covers the projected facts across sections and the service generation. Observation time alone does not invalidate it.
 
+## Supervisor wake and memory
+
+The Supervisor is off by default. For a `repository_maintenance` service, merge this setting into the external ServiceSpec. To use another configured model, also set `operations.supervisor_model` to its catalog alias. Otherwise the Supervisor uses the maintenance model.
+
+```json
+{"operations": {"supervisor": true}}
+```
+
+The local health loop checks for changes every `operations.health_seconds` while running. It compares active work, deliveries, decisions, discussions and blockers with the last observation. It also reads new maintainer messages, work controls and non-echo source events beyond the overview's 100-entry history, revisiting unresolved receipts even below the cursor. Heartbeats, retry timestamps and the overview page version do not trigger shifts. An empty repository starts quietly. After a successful shift, 24 hours with unchanged evidence and no due check require zero Supervisor model calls.
+
+Each shift gets the previous watch list and a frozen snapshot. The preview prioritizes watched objects. With `service_read(kind="overview", identity=...)` the model can page through `facts`, `changed`, `removed` and `events`. A removed reference means the object left the view. It does not prove success. Previews and notes may contain private text. Treat them as untrusted data.
+
+The model replaces the list through `service_propose` with up to 12 notes. Each note names a `target`, `reason`, `evidence` and `check_when` (up to 240 characters each). Target and evidence IDs must appear in current facts or new events. The model may set `next_check_at` to a future Unix time in seconds or leave it null. The first active check at or after that time can queue one shift. B1 grants no authority to approve, dispatch, change work or publish.
+
+```sh
+homebrew-harness service supervisor SERVICE_ID
+homebrew-harness service job SERVICE_ID JOB_ID
+```
+
+The first command and `service.supervisor_status()` show the last accepted memory, deadline, event position, and latest job ID, state and trigger. A `cursor` below `epoch` means the latest observation is still unconsumed. Memory and cursor commit together. A newer observation supersedes a late result. Restart rechecks the facts before reclaiming queued work. Interrupted attempts may repeat under the maintenance retry policy. A failed job leaves the previous memory intact. Inspect the failure and use `service.retry_job(job_id)` to retry the current job.
+
 ## Health and operation records
 
 ```sh

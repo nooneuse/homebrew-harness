@@ -138,6 +138,7 @@ class ServiceModels:
         spec = self.agent.runtime.spec
         alias = {
             "audit": spec.operations.get("audit_model"),
+            "supervisor": spec.operations.get("supervisor_model"),
             "review": (spec.delivery or {}).get("review_model"),
             "publication": (spec.delivery or {}).get("review_model"),
         }.get(job["kind"])
