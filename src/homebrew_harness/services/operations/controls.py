@@ -19,6 +19,10 @@ def dispatch(manager, method, payload, request_id):
         raise ValueError("Select a registered upgrade alias.")
     if method == "ops_audit" and type(payload.get("force", False)) is not bool:
         raise ValueError("Audit force must be a boolean.")
+    if method == "supervisor_status":
+        from ..supervisor import status
+
+        return status(manager.runtime)
     if method == "overview":
         from ..overview import page as overview_page
 

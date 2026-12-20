@@ -42,6 +42,7 @@ MAINTENANCE_QUERIES = {
     "report_inbox": {"context", "cursor", "limit"},
 }
 OPERATIONS_QUERIES = {
+    "supervisor_status": set(),
     "overview": {"section", "cursor", "limit", "expected_version"},
     "ops_health": {"cursor", "limit", "expected_version"},
     "ops_list": {"cursor", "limit"},

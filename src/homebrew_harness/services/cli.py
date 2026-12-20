@@ -313,6 +313,9 @@ def commands(parser, *, attach=True):
     decide.add_argument("identity")
     _decision_arguments(decide, "REQUEST_ID")
     decide.add_argument("--revision", type=int, default=0)
+    supervisor = actions.add_parser("supervisor", help="Inspect Supervisor memory and the next check.")
+    if attach:
+        supervisor.add_argument("service_id")
     from .overview import SECTIONS
 
     overview = actions.add_parser("overview", help="Inspect current work, waits and recent changes.")
@@ -626,6 +629,8 @@ def _render_command(value, args):
 
 
 def operate(service, args, *, inbox_snapshot=None, inbox_requests=None):
+    if args.command == "supervisor":
+        return service.supervisor_status()
     if args.command == "overview":
         return service.overview(section=args.section, cursor=args.cursor, limit=args.limit,
                                 expected_version=args.expected_version)

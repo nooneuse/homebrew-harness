@@ -151,6 +151,7 @@ def check_model_profiles(spec, models):
         spec.communication.get("review_model"),
         spec.communication.get("assessment_model"),
         spec.operations.get("audit_model"),
+        spec.operations.get("supervisor_model"),
         spec.run_defaults.get("model_profile"),
         *spec.run_defaults.get("fallback_models", ()),
         *(member.get("model_profile") for member in spec.run_defaults.get("members", ())),

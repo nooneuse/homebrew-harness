@@ -300,6 +300,10 @@ class WorkService:
 
 
 class ServiceControls:
+    def supervisor_status(self):
+        """Inspect the last committed shift and current Supervisor job."""
+        return self.query("supervisor_status")
+
     def overview(self, *, section="all", cursor=0, limit=20, expected_version=None):
         """Read current repository facts, optionally pinned to a previously seen version."""
         return self.query("overview", {
