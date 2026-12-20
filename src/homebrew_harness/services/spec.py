@@ -157,6 +157,8 @@ class ServiceSpec:
         from .operations.spec import validate as validate_operations
 
         object.__setattr__(self, "operations", validate_operations(self.operations))
+        if self.operations["supervisor"] and self.profile != "repository_maintenance":
+            raise ValueError("Supervisor requires the repository maintenance profile.")
         from .notifications import validate_notifications
 
         object.__setattr__(self, "notifications", validate_notifications(self.notifications))

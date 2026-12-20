@@ -374,6 +374,7 @@ def build_tool_pool(client, model, workdir, components: LoopComponents):
         ),
         allow_connect=not subagent and team_member is None,
         allowlist=tool_allowlist,
+        strict_allowlist=components.strict_tool_allowlist,
         bash_policy=components.bash_policy,
         artifacts=components.artifact_store,
         models=components.model_registry,

@@ -233,7 +233,7 @@ def _changes(conn, owner):
             yield dict(item, id=key, kind="activity", sequence=row["sequence"], created_at=row["created_at"])
 
 
-def _snapshot(runtime, conn):
+def _snapshot(runtime, conn, *, include_history=True):
     owner = "service:" + runtime.id
 
     def rows(kind, condition="1"):
@@ -266,7 +266,7 @@ def _snapshot(runtime, conn):
         groups["discussions"].append(item)
     _work(runtime, conn, rows, runs, set(unavailable), waits, groups)
     groups["blockers"].extend(_blockers(rows, facts, groups))
-    changes = list(_changes(conn, owner))
+    changes = list(_changes(conn, owner)) if include_history else []
     groups["changes"] = changes[:HISTORY_LIMIT]
     header = _fields(facts, "service_id", "state", "operations_phase", "live", "ready")
     header.update(generation=meta["generation"], scope=meta["scope"], history_has_more=len(changes) > HISTORY_LIMIT,

@@ -71,6 +71,7 @@ class ToolPool:
         mcp=None,
         allow_connect=True,
         allowlist=None,
+        strict_allowlist=False,
         bash_policy=None,
         artifacts=None,
         mcp_workdir=None,
@@ -218,6 +219,10 @@ class ToolPool:
             wrapper["function"]["parameters"]["properties"]["tool"] = {"type": "string", "enum": list(bindings)}
             tools.append(wrapper)
             handlers = {**handlers, "invoke_mcp_tool": lambda **_kw: None}
+        # Some read-only jobs also exclude implicit execution controls and wrappers.
+        # Apply the same final scope to schemas and registered handlers.
+        if strict_allowlist and access is not None:
+            tools = [t for t in tools if t["function"]["name"] in access]
         if not any(t["function"]["name"] not in CONTROL_TOOLS for t in tools):
             tools = [t for t in tools if t["function"]["name"] not in CONTROL_TOOLS]
         names = [tool["function"]["name"] for tool in tools]

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .protocol import request_key, fingerprint
 from .operations import incidents
+from . import supervisor
 from .maintenance_spec import text, number
 from .store import RecordUnavailable, WorkQueueFull, work_decisions_closed
 
@@ -391,6 +392,9 @@ class MaintenanceStore:
             )
 
     def fail_target(self, conn, job):
+        if job["kind"] == "supervisor":
+            # The failed job is visible through supervisor_status and retry_job.
+            return
         if job["kind"] == "integration_assessment":
             from .delivery.periodic import fail
 
@@ -478,6 +482,8 @@ class MaintenanceStore:
 
         # Rank unfinished messages before testing eligibility. A paused,
         # running or backing-off head holds only its own conversation.
+        # An obsolete Supervisor job is visible only to the cleanup path. A
+        # current one cannot compete for a slot before this generation samples.
         return conn.execute(
             f"""
             WITH ready AS (
@@ -487,10 +493,14 @@ class MaintenanceStore:
                            coalesce(json_extract(j.value,'$.next_attempt'),0)) AS queued,
                        json_extract(j.value,'$.state')='running'
                            AND json_extract(j.value,'$.generation') IS ? AS claimed,
-                       json_extract(j.value,'$.state')!='paused'
-                           AND coalesce(json_extract(j.value,'$.pause_requested'),0)=0
-                           AND coalesce(json_extract(j.value,'$.next_attempt'),0)<=?
-                           AND NOT ({HELD_TRIAGE}) AS eligible,
+                       CASE WHEN json_extract(j.value,'$.kind')='supervisor' AND s.key IS NULL
+                            THEN NOT ?
+                            ELSE json_extract(j.value,'$.state')!='paused'
+                              AND coalesce(json_extract(j.value,'$.pause_requested'),0)=0
+                              AND coalesce(json_extract(j.value,'$.next_attempt'),0)<=?
+                              AND NOT ({HELD_TRIAGE})
+                              AND (s.key IS NULL OR json_extract(s.value,'$.generation') IS ?)
+                       END AS eligible,
                        row_number() OVER (
                            PARTITION BY m.key IS NULL,
                                coalesce(json_extract(m.value,'$.context'),j.key)
@@ -500,6 +510,11 @@ class MaintenanceStore:
                   ON m.section='service_messages' AND m.owner=j.owner
                  AND json_extract(j.value,'$.kind')='conversation'
                  AND m.key=json_extract(j.value,'$.target')
+                LEFT JOIN records s ON json_extract(j.value,'$.kind')='supervisor' AND ?
+                 AND s.section='service_supervisor' AND s.key=? AND s.owner=j.owner
+                 AND json_extract(s.value,'$.job_id')=j.key
+                 AND json_extract(s.value,'$.epoch')=j.revision
+                 AND json_extract(s.value,'$.cursor')<j.revision
                 WHERE j.section='service_jobs_model' AND j.owner=?
                   AND json_extract(j.value,'$.state') IN ('queued','running','paused')
             )
@@ -508,7 +523,8 @@ class MaintenanceStore:
             WHERE ordinal=1 AND eligible AND NOT claimed
             ORDER BY queued,position LIMIT ?
             """,
-            (self.header["generation"], time.time(), "service:" + self.id,
+            (self.header["generation"], peek, time.time(), self.header["generation"],
+             supervisor.enabled(self), self.id, "service:" + self.id,
              peek, 1 if peek else current_limits().service_job_batch),
         ).fetchall()
 
@@ -531,6 +547,9 @@ class MaintenanceStore:
             rows = self._ready_jobs(conn)
             for (raw,) in rows:
                 job = json.loads(raw)
+                if job["kind"] == "supervisor" and not supervisor.current(self, conn, job):
+                    self._save_job_state(conn, {**job, "state": "stale"})
+                    continue
                 if job["kind"] == "incident" and not self._incident_current(conn, job):
                     self._save_job_state(conn, {**job, "state": "stale"})
                     continue
@@ -839,6 +858,9 @@ class MaintenanceStore:
         with self.db.write() as conn:
             meta = self.store.guard(conn, self.header)
             current = self.db._get(conn, "service_jobs_model", job["id"])
+            if job["kind"] == "supervisor" and (not current or current.get("service_id") != self.id):
+                # Never recreate a vanished shift from a late worker result.
+                return {**job, "state": "stale"}
             if current["kind"] == "conversation" and current["state"] == "stopped":
                 # A stop can commit while the execution is returning a proposal.
                 return current
@@ -847,6 +869,8 @@ class MaintenanceStore:
                 or current["generation"] != self.header["generation"]
             ):
                 raise ValueError("Job ownership changed.")
+            if current["kind"] == "supervisor" and not supervisor.current(self, conn, current):
+                return self._save_job_state(conn, {**current, "state": "stale"})
             if current["kind"] == "incident" and not self._incident_current(conn, current):
                 return self._save_job_state(conn, {**current, "state": "stale"})
             if (

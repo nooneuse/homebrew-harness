@@ -243,6 +243,14 @@ class Operations:
 
         refresh(self)
         incidents.record(self, health["issues"])
+        if self.spec.get("supervisor"):
+            from .. import supervisor
+
+            try:
+                supervisor.observe(self.runtime)
+                self.runtime.phase_succeeded("supervisor", self.store.get(self.runtime.id))
+            except Exception as error:
+                self.runtime.report_failure("service", error, phase="supervisor")
 
     def park(self):
         if self.runtime.maintenance:
