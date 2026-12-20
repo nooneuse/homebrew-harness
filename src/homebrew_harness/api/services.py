@@ -157,6 +157,10 @@ class ServiceHandle(ServiceControls, Handle):
                 code="not_owned",
                 ref=self.ref,
             )
+        if method == "supervisor_dry_run" and request_id is not None:
+            from homebrew_harness.services.protocol import validate_dry_run_id
+
+            validate_dry_run_id(request_id)
         request_id = request_id or "control_" + uuid.uuid4().hex
         if self.runtime is not None and not self.runtime.finished.is_set():
             return self.runtime.dispatch(self.id, method, payload, request_id)

@@ -166,6 +166,11 @@ class SetupValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown model profile"):
             self.validate()
 
+    def test_dry_run_model_must_be_registered_even_with_supervisor_off(self):
+        self.spec["operations"] = {"supervisor_model": "unregistered"}
+        with self.assertRaisesRegex(ValueError, "Unknown model profile"):
+            self.validate()
+
     def test_registered_role_models_validate_without_opening_providers(self):
         catalog = self.private / "models.json"
         catalog.write_text(json.dumps({

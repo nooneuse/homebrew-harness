@@ -182,6 +182,11 @@ def validate_method(method, payload):
         raise ValueError("Unknown control method or fields.")
 
 
+def validate_dry_run_id(request_id):
+    if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
+        raise ValueError("A dry-run request ID must contain 1 to 256 characters and cannot be blank.")
+
+
 def validate_envelope(value):
     if not isinstance(value, dict) or set(value) != {
         "version",
@@ -199,7 +204,9 @@ def validate_envelope(value):
         raise ValueError("Invalid service reference.")
     validate_method(value["method"], value["payload"])
     request_id = value["request_id"]
-    if request_id is not None and (
+    if value["method"] == "supervisor_dry_run":
+        validate_dry_run_id(request_id)
+    elif request_id is not None and (
         not isinstance(request_id, str) or not 1 <= len(request_id) <= 256
     ):
         raise ValueError("Invalid control request_id.")

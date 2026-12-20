@@ -638,6 +638,10 @@ def operate(service, args, *, inbox_snapshot=None, inbox_requests=None):
     if args.command == "supervisor":
         if args.request_id is not None and not args.dry_run:
             raise ValueError("Use --request-id with --dry-run.")
+        if args.request_id is not None and not args.request_id.strip():
+            raise ValueError("Supply a nonempty --request-id or omit it for a new dry run.")
+        if args.preview is not None and not args.preview.strip():
+            raise ValueError("Supply a nonempty job ID with --preview.")
         if args.wait is not None and (args.wait < 0 or not (args.dry_run or args.preview)):
             raise ValueError("Use a nonnegative --wait with --dry-run or --preview.")
         if not args.dry_run and not args.preview:

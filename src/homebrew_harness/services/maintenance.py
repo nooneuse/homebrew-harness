@@ -643,7 +643,7 @@ class Maintenance:
         if method == "supervisor_preview":
             from .supervisor import preview_status
 
-            return preview_status(self.store, payload["id"])
+            return preview_status(self.store, payload.get("id"))
         if method == "work_record_read":
             from .work_records import read
             return read(self.runtime, payload["id"], payload.get("kind", "index"),

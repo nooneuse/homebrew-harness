@@ -165,7 +165,10 @@ def enqueue_preview(runtime, conn, request_id):
     if header["state"] != "running" or header["operations_phase"] != "active":
         raise ValueError("Run a Supervisor preview on an active, running service.")
     facts = list(_facts(groups))
-    batch = supervisor_events.batch(conn, store, state)
+    # A live shift owns its own frozen batch. Preview from committed progress
+    # without consuming it, or sample recent history on a never-enabled service.
+    pending = enabled(store) or state["cursor"] or state["position"] or state.get("scanned")
+    batch = supervisor_events.batch(conn, store, state, preview_window="pending" if pending else "recent")
     data = _payload(runtime, state, facts, [_digest(row) for row in facts], batch,
                     now, "manual", coordinating=True)
     # A host command gets a separate durable job, never a live epoch or event commit.
@@ -181,6 +184,14 @@ def finish_preview(store, conn, job, result):
     return "completed"
 
 
+def _event_window(data):
+    # Previously saved previews have no truncation information.
+    if "event_window" not in data:
+        return {}
+    return {"event_window": data["event_window"], "events_truncated": data["events_truncated"],
+            "event_count": len(data["events"])}
+
+
 def preview_status(store, identity):
     from homebrew_harness.runtime.limits import current_limits
     from .protocol import response_size
@@ -190,7 +201,7 @@ def preview_status(store, identity):
         raise ValueError("Select a Supervisor dry-run job from this service.")
     data = job["input"]
     report = dict(dry_run=True, job_id=job["id"], state=job["state"], attempts=job["attempts"],
-                  observed_at=data["observed_at"], live_cursor_at_start=job["revision"])
+                  observed_at=data["observed_at"], live_cursor_at_start=job["revision"], **_event_window(data))
     if job["state"] == "failed":
         report["error"] = _display(job.get("error_detail") or job.get("error") or "Preview failed", 400)
     if job["state"] != "completed":
@@ -299,6 +310,7 @@ def preview(data):
         "sections": {key: len(data[key]) for key in SECTIONS},
         "removed_preview": data["removed"][:10],
         "latest_events": data["events"][-5:],
+        **_event_window(data),
         **({k: data[k] for k in ("prior_receipts", "max_delay_seconds")} if data.get("coordination") else {}),
         "overview_preview": [facts[i] for i in indices],
     }

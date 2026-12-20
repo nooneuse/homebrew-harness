@@ -6,7 +6,7 @@ import subprocess
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from homebrew_harness import RemoteService
@@ -41,6 +41,113 @@ class DryRunTests(fixture.CoordinationFixture, unittest.TestCase):
             "service_work", "service_decisions", "service_incidents", "service_operations",
             "service_activity", "service_actions", "service_communication_actions", "service_notifications",
         )}
+
+    def add_events(self, start, stop, text="Change"):
+        with self.store.db.write() as conn:
+            for index in range(start, stop):
+                self.store.put(conn, "events", dict(id=f"e{index}", content={"body": text}))
+
+    def test_candidate_model_and_recent_window_before_enabling_supervisor(self):
+        from tests.services.communication.test_reasoning import DiscussionReasoning
+
+        DiscussionReasoning.models(self)  # lead -> planner, reply -> writer
+        self.open(automatic=True, supervisor=False, supervisor_coordination=False, supervisor_model="reply")
+        self.peer.proposals = [SLEEP, SLEEP]
+        self.add_events(1, 106)
+        first = self.run_cli("--dry-run", "--request-id", "first")
+        self.add_events(106, 107, "New instructions password=abcdefghijklmnop")
+        second = self.run_cli("--dry-run", "--request-id", "second")
+        self.assertEqual(self.run_cli("--dry-run", "--request-id", "first"), first)
+        self.assertEqual([r["model"] for r in self.peer.models], ["writer", "writer"])
+        for report, request, last in zip((first, second), self.peer.models, (105, 106)):
+            data = self.store.job_get(report["job_id"])["input"]
+            self.assertEqual([e["id"] for e in data["events"]], [f"e{i}" for i in range(last - 99, last + 1)])
+            model = next(json.loads(m["content"])["input"] for m in request["messages"]
+                         if m["role"] == "user" and m["content"].startswith('{"job":'))
+            self.assertEqual(model["latest_events"], report["events"])
+            self.assertEqual(report["events"][-1]["id"], f"e{last}")
+            for view in (model, report):
+                self.assertEqual((view["event_window"], view["event_count"], view["events_truncated"]),
+                                 ("recent", 100, True))
+                self.assertNotIn("abcdefghijklmnop", str(view))
+        self.manager.observe()
+        self.assertEqual(self.service.supervisor_status(), {"enabled": False})
+        self.assertFalse(self.runtime.store.runtime.items("service_supervisor"))
+
+    def test_recent_window_keeps_newest_whole_events_within_utf8_budget(self):
+        self.open(supervisor=False, supervisor_coordination=False)
+        self.add_events(1, 91, "值" * 230)
+        job = self.preview()
+        events = job["input"]["events"]
+        self.assertTrue(job["input"]["events_truncated"])
+        self.assertTrue(0 < len(events) < 90)
+        self.assertLessEqual(len(json.dumps(events, ensure_ascii=False).encode()), 64 * 1024)
+        self.assertEqual([r["id"] for r in events], [f"e{i}" for i in range(91 - len(events), 91)])
+
+    def test_recent_window_skips_echoes_and_unaccepted_controls_before_paging(self):
+        self.open(supervisor=False, supervisor_coordination=False)
+        self.add_events(1, 99)
+        with self.store.db.write() as conn:
+            self.store.put(conn, "messages", dict(id="message", text="Please review"))
+            for name, result in (("accepted", {"accepted": True, "id": "work"}),
+                                 ("waiting", None), ("denied", {"accepted": False})):
+                self.store.db._put(conn, "service_commands", name, dict(
+                    checkpoint="service:" + self.store.id, method="work_pause", result=result))
+            for echo in ("pending_echo", "echo"):
+                self.store.put(conn, "events", dict(id=echo, echo=echo))
+        data = self.preview()["input"]
+        self.assertFalse(data["events_truncated"])
+        self.assertEqual([e["id"] for e in data["events"]], [f"e{i}" for i in range(1, 99)] + ["message", "accepted"])
+        self.assertFalse(self.runtime.store.runtime.items("service_supervisor_pending"))
+
+    def test_pending_preview_during_live_shift_samples_from_committed_progress(self):
+        self.open()
+        self.add_events(1, 2)
+        live = self.shift()
+        self.add_events(2, 104)
+        trial = self.preview()
+        self.assertEqual([e["id"] for e in live["input"]["events"]], ["e1"])
+        self.assertEqual(trial["input"]["event_window"], "pending")
+        self.assertTrue(trial["input"]["events_truncated"])
+        self.assertEqual([e["id"] for e in trial["input"]["events"]], [f"e{i}" for i in range(1, 101)])
+        self.store.finish(trial, SLEEP)
+        self.store.finish(live, SLEEP)
+        following = self.shift()
+        self.assertEqual([e["id"] for e in following["input"]["events"]], [f"e{i}" for i in range(2, 102)])
+
+    def test_disabled_service_keeps_existing_scanned_position_for_preview(self):
+        self.open(supervisor=False, supervisor_coordination=False)
+        self.add_events(1, 3)
+        with self.store.db.write() as conn:
+            state = supervisor._state(conn, self.store)
+            state["scanned"] = conn.execute(
+                "SELECT rowid FROM records WHERE section='service_events' AND key='e1'").fetchone()[0]
+            self.store.db._put(conn, "service_supervisor", self.store.id, state)
+        before = self.protected()
+        data = self.preview()["input"]
+        self.assertEqual(data["event_window"], "pending")
+        self.assertEqual([e["id"] for e in data["events"]], ["e2"])
+        self.assertEqual(self.protected(), before)
+
+    def test_invalid_ids_do_not_create_jobs_or_reach_sqlite(self):
+        self.open()
+        with RemoteService.from_root(self.control, control=True) as remote:
+            for service in (self.service, remote):
+                for value in (None, 42, 2**100, {}, [], "", "   "):
+                    with self.subTest(service=type(service), value=value):
+                        with self.assertRaisesRegex(SDKError, "nonempty service job ID"):
+                            service.supervisor_preview(value)
+                for value in ("", "   ", 0, False, {}, [], "x" * 257):
+                    with self.assertRaises(SDKError):
+                        service.supervisor_dry_run(request_id=value)
+        for args in (("--preview", ""), ("--preview", "  "), ("--dry-run", "--request-id", ""),
+                     ("--dry-run", "--request-id", "  ")):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main(["service", "--cwd", str(self.control), "supervisor", self.service.id, *args]), 1)
+                self.assertIn("nonempty", err.getvalue())
+        self.assertFalse(self.store.has_waiter())
+        self.assertFalse(self.runtime.store.runtime.items("service_jobs_model"))
+        self.assertNotEqual(self.service.supervisor_dry_run()["job_id"], self.service.supervisor_dry_run()["job_id"])
 
     def test_cli_replays_conflicting_and_independent_edits_with_coordination_off(self):
         self.open(automatic=True, supervisor=False, supervisor_coordination=False)

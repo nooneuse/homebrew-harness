@@ -115,19 +115,26 @@ Supervisor 自己派发诊断或规划、规划被认领、工作修订号单独
 
 ## Supervisor 试运行
 
-在运行中的 `repository_maintenance` 服务上，可先预览 Supervisor 的建议，两个正式开关都可以保持关闭。发起试运行需要控制权限。它会调用已配置的 Supervisor 模型，未单独指定时沿用维护模型，占用常规模型队列的执行机会并消耗 token。即使仓库处于空闲期，每个新请求也会主动发起一次预览。
+在运行中的 `repository_maintenance` 服务上，可先预览 Supervisor 的建议。创建服务时，即使 `supervisor` 和 `supervisor_coordination` 都关闭，也可以把 `operations.supervisor_model` 设为已注册的模型别名来试用候选模型。省略时沿用维护模型。发起试运行需要控制权限，占用常规模型队列的执行机会并消耗 token。即使仓库处于空闲期，每个新请求也会主动发起一次预览。
 
 ```sh
 homebrew-harness service supervisor SERVICE_ID --dry-run --request-id trial-1
 homebrew-harness service supervisor SERVICE_ID --preview JOB_ID
 ```
 
-第一条命令默认最多等待 30 秒，使用 `--wait 0` 可立即返回。若任务还在排队或运行，将返回的 `job_id` 传给第二条命令即可查看进度和结果。查看预览或重复提交同一个请求 ID 都不会额外调用模型。需要重新采样时请换用新的请求 ID。一次尝试可以包含多轮模型推理，也可以在保存检查点后让出执行机会。试运行失败后需要显式重试。
+第一条命令默认最多等待 30 秒，使用 `--wait 0` 可立即返回。若任务还在排队或运行，将返回的 `job_id` 传给第二条命令即可查看进度和结果。显式指定的 `--request-id` 最多 256 个字符，它和 `--preview` 的值都不能为空或全为空白。查看预览或重复提交同一个请求 ID 会沿用原始快照，不会额外调用模型。要重新采样，请换用新请求 ID 或省略 `--request-id` 让系统自动生成。一次尝试可以包含多轮模型推理，也可以在保存检查点后让出执行机会。试运行失败后需要显式重试。
 
 ```python
 receipt = service.supervisor_dry_run(request_id="trial-1")
 report = service.supervisor_preview(receipt["job_id"])
 ```
+
+报告和模型输入中的 `event_window` 说明本次如何选取事件。
+
+- `recent` 表示正式 Supervisor 已关闭且没有历史进度。优先保留最新的事件，再按时间正序呈现。已确认或待确认的回声、尚未接受或已拒绝的控制命令都不占名额。
+- `pending` 表示正式 Supervisor 已开启或已有历史进度。按正式值班的顺序，从已提交的进度读取一批待处理输入。正在执行的班次有自己的快照，两者可能不同。
+
+`event_count` 是快照中的事件总数，报告的 `events` 最多摘录末尾 5 条。`events_truncated` 表示采样触及行数或字节上限而省略了输入。每批行数取 100 和服务分页行数中的较小值。事件字节预算取 64 KiB 和单条存储记录字节上限的四分之一中的较小值。
 
 完成后查看 `result.actions` 中的动作、理由或简报，以及取自当时快照的 `evidence` 和 `events` 摘录。`would_apply` 表示动作在预览结算时通过了协调检查，`stale` 表示复核未通过，例如授权已经变化。两者都不授予后续执行权限。若响应较大，服务可能省略摘录或结果。可用 `service.record("jobs", job_id, offset=..., limit=...)` 或 `service record SERVICE_ID jobs JOB_ID` 分页读取完整任务，包括冻结的输入和提案。
 

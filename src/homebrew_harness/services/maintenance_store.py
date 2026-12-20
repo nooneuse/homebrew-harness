@@ -611,6 +611,8 @@ class MaintenanceStore:
         return None
 
     def job_get(self, identity):
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError("Supply a nonempty service job ID.")
         value = self.store.runtime.get("service_jobs_model", identity)
         if not value or value["service_id"] != self.id:
             raise ValueError("Unknown service job.")

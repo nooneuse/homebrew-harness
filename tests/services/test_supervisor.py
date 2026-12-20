@@ -59,7 +59,9 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(service.supervisor_status(), {"enabled": False})
         with self.assertRaises(ValueError):
             ServiceSpec(str(self.project), operations={"supervisor": True})
-        for options in ({"supervisor": 1}, {"supervisor_model": "unused"}):
+        with self.assertRaises(ValueError):
+            ServiceSpec(str(self.project), operations={"supervisor_model": "candidate"})
+        for options in ({"supervisor": 1}, {"supervisor_model": "  "}, {"supervisor_model": False}):
             with self.assertRaises(ValueError):
                 ServiceSpec(str(self.project), profile="repository_maintenance", operations=options)
 

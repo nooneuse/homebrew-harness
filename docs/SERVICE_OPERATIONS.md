@@ -138,19 +138,26 @@ Use `homebrew-harness service overview SERVICE_ID --section work` to inspect act
 
 ## Supervisor dry run
 
-To see what the Supervisor would propose before enabling it, use a running `repository_maintenance` service. Both Supervisor switches can stay off. Starting a preview requires control access and uses the configured Supervisor model or its maintenance fallback. It consumes model tokens and a slot in the ordinary reasoning queue. Each new request explicitly asks for a preview, even during a quiet period.
+To see what the Supervisor would propose before enabling it, use a running `repository_maintenance` service. When creating the service, you can set `operations.supervisor_model` to a registered catalog alias to evaluate a candidate model with both `supervisor` and `supervisor_coordination` off. Omit it to use the maintenance model. Starting a preview requires control access and consumes model tokens and a slot in the ordinary reasoning queue. Each new request explicitly asks for a preview, even during a quiet period.
 
 ```sh
 homebrew-harness service supervisor SERVICE_ID --dry-run --request-id trial-1
 homebrew-harness service supervisor SERVICE_ID --preview JOB_ID
 ```
 
-The first command waits up to 30 seconds by default. Use `--wait 0` to return immediately. A pending response includes the `job_id` to pass to the second command. Reading a preview or replaying the same request ID costs no additional model calls. Use a new request ID to sample again. One attempt can include multiple model turns and checkpointed yields. A failed preview waits for an explicit retry.
+The first command waits up to 30 seconds by default. Use `--wait 0` to return immediately. A pending response includes the `job_id` to pass to the second command. Both `--request-id` and `--preview` require nonblank values when supplied. Request IDs can contain up to 256 characters. Reading a preview or replaying the same request ID reuses the frozen input without another model call. To sample again, supply a new request ID or omit `--request-id` to generate one. One attempt can include multiple model turns and checkpointed yields. A failed preview waits for an explicit retry.
 
 ```python
 receipt = service.supervisor_dry_run(request_id="trial-1")
 report = service.supervisor_preview(receipt["job_id"])
 ```
+
+The report and model input include `event_window` to explain how the preview selected events.
+
+- `recent` applies when the live Supervisor is off and has no saved progress. The preview keeps the newest events that fit and presents them in chronological order. Echoes, pending echoes and unaccepted control commands take no space in this window.
+- `pending` applies when the live Supervisor is on or has saved progress. The preview reads one batch in live processing order from the last committed position. A shift already in progress has its own snapshot and may see different events.
+
+`event_count` counts all events in the snapshot. The report's `events` excerpt contains at most the last five. `events_truncated` indicates that the row or byte limit excluded input from the snapshot. Each batch covers up to 100 rows or the configured service page size, whichever is smaller. The event budget is the smaller of 64 KiB and one quarter of the storage record byte limit.
 
 On completion, inspect `result.actions`, their reasons or brief, and the frozen `evidence` and `events` excerpts. A `would_apply` action passed the coordination checks at preview settlement. A `stale` action failed revalidation, for example after a grant changed. Neither status grants future authority. The full job, including the frozen input and candidate, is available through paginated `service.record("jobs", job_id, offset=..., limit=...)` or `service record SERVICE_ID jobs JOB_ID`. Large responses may omit excerpts or the result to fit the control frame.
 
