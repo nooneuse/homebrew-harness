@@ -4,7 +4,7 @@ import time
 
 from homebrew_harness.runtime.errors import failure_message_signature
 
-from . import supervisor_events
+from . import supervisor_events, supervisor_coordination as coordination
 from .inbox import _display
 from .protocol import fingerprint
 from .store import RecordUnavailable
@@ -57,6 +57,8 @@ def status(runtime):
         result = {key: state.get(key) for key in (
             "cursor", "epoch", "position", "memory", "next_check_at", "last_checked_at", "job_id", "trigger",
         )}
+        if coordination.enabled(runtime):
+            result.update(coordination=True, receipts=state.get("receipts", []), last_brief=state.get("last_brief"))
         job = _job(store, conn, state)
         if "last_invalid_event" in state:
             result["last_invalid_event"] = state["last_invalid_event"]
@@ -87,6 +89,41 @@ def _facts(groups):
             yield row
 
 
+def _digest(row):
+    # Keep exact revisions in the frozen facts for settlement, not wake detection.
+    values = {k: v for k, v in row.items() if k not in {"directive", "work_revision"}}
+    if values.get("recovery_state") == "running":
+        values["recovery_state"] = "queued"
+    return fingerprint(values)
+
+
+def _accepted(facts, receipts):
+    # Acknowledge only our own writes on top of the frozen input. Resampling
+    # here would silently consume changes that arrived during reasoning.
+    diagnoses, plans = {}, {}
+    for receipt in receipts:
+        if receipt["state"] != "applied":
+            continue
+        if receipt["kind"] == "diagnose":
+            diagnoses[receipt["incident_id"]] = receipt["operation_id"]
+        elif receipt["kind"] == "plan_recovery":
+            plans[receipt["work_id"]] = receipt["job_id"]
+    accepted = {}
+    for row in facts:
+        if row.get("incident_id") in diagnoses:
+            row = dict(row, diagnosis_operation_id=diagnoses[row["incident_id"]])
+        elif row["section"] == "work" or row.get("code") in {"work_paused", "work_failed", "run_blocked", "triage_failed"}:
+            identity = row["id"] if row["section"] == "work" else row["work_id"]
+            if identity in plans:
+                row = dict(row, recovery_job_id=plans[identity], recovery_state="queued")
+                if row["waiting_on"] == "maintainer":
+                    row["waiting_on"] = "runtime"
+                if row["section"] == "work":
+                    row["planning_eligible"] = False
+        accepted[_digest(row)] = _reference(row)
+    return accepted
+
+
 def _reference(row):
     keys = ("section", "id", "code", "target", "work_id", "action_id") if row["section"] == "blockers" else ("section", "id")
     return {k: row[k] for k in keys if k in row}
@@ -110,7 +147,7 @@ def observe(runtime, *, now=None):
         if header["state"] != "running" or header["operations_phase"] != "active":
             return
         facts = list(_facts(groups))
-        hashes = [fingerprint(row) for row in facts]
+        hashes = [_digest(row) for row in facts]
         signature = fingerprint(sorted(set(hashes)))
         outstanding = state["epoch"] != state["cursor"]
         generation = runtime.header["generation"]
@@ -157,6 +194,13 @@ def observe(runtime, *, now=None):
                 "changed": [i for i, digest in enumerate(hashes) if digest not in previous],
                 "removed": [ref for ref in previous.values() if fingerprint(ref) not in present],
             }
+            if coordination.enabled(runtime):
+                prior = state.get("receipts", []) if state.get("receipts_cursor") == state["cursor"] else []
+                payload.update(
+                    coordination=True, max_delay_seconds=runtime.spec.operations["supervisor_max_delay_seconds"],
+                    prior_receipts=[{k: v for k, v in receipt.items() if k not in {"reason", "summary", "refs"}}
+                                    for receipt in prior],
+                )
             job = store.job(conn, "supervisor", store.id, epoch, payload, "supervisor:" + str(epoch))
             state.update(epoch=epoch, observed=signature, job_id=job["id"], trigger=trigger)
         elif batch is not None:
@@ -186,6 +230,7 @@ def preview(data):
         "sections": {key: len(data[key]) for key in SECTIONS},
         "removed_preview": data["removed"][:10],
         "latest_events": data["events"][-5:],
+        **({k: data[k] for k in ("prior_receipts", "max_delay_seconds")} if data.get("coordination") else {}),
         "overview_preview": [facts[i] for i in indices],
     }
 
@@ -197,9 +242,13 @@ def read(data, section):
 
 
 def validate(store, job, result, conn=None):
-    if (not isinstance(result, dict) or set(result) != {"memory", "next_check_at"}
+    fields = {"memory", "next_check_at"}
+    if job["input"].get("coordination") and isinstance(result, dict) and "actions" in result:
+        fields.add("actions")
+    if (not isinstance(result, dict) or set(result) != fields
             or not isinstance(result["memory"], list) or len(result["memory"]) > 12):
-        raise ValueError("Provide only memory (up to 12 notes) and next_check_at.")
+        extra = " and optional actions" if job["input"].get("coordination") else ""
+        raise ValueError(f"Provide memory (up to 12 notes), next_check_at{extra}.")
     due = result["next_check_at"]
     if due is not None and (type(due) not in (float, int) or not 0 < due <= 253402300799
                             or due <= job["input"]["observed_at"]
@@ -218,7 +267,10 @@ def validate(store, job, result, conn=None):
         if not reason or not condition:
             raise ValueError("Provide a readable reason and review condition.")
         memory.append(dict(note, reason=reason, check_when=condition))
-    return dict(result, memory=memory)
+    value = dict(result, memory=memory)
+    if "actions" in fields:
+        value["actions"] = coordination.validate(data, result["actions"], submitting=conn is None)
+    return value
 
 
 def apply(store, conn, job, result):
@@ -226,8 +278,18 @@ def apply(store, conn, job, result):
         return "stale"
     data = job["input"]
     state = _state(conn, store)
+    receipts = []
+    if result.get("actions"):
+        receipts = coordination.apply(store, conn, job, result["actions"])
+        result["receipts"] = receipts
+        state["receipts"] = receipts
+        state["receipts_cursor"] = job["revision"]
+        for receipt in receipts:
+            if receipt["kind"] == "brief" and receipt["state"] == "applied":
+                state["last_brief"] = dict(receipt, created_at=time.time())
     supervisor_events.commit(conn, store, state, data)
     state.update(cursor=job["revision"], last_checked_at=time.time(),
-                 accepted={fingerprint(row): _reference(row) for row in data["facts"]}, **result)
+                 accepted=_accepted(data["facts"], receipts),
+                 memory=result["memory"], next_check_at=result["next_check_at"])
     store.db._put(conn, "service_supervisor", store.id, state)
     return "completed"

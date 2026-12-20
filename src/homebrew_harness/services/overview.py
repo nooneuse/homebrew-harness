@@ -25,7 +25,7 @@ def _subject(value):
             if isinstance(v, (str, int))}
 
 
-def _decisions(runtime, observed, native, by_run, now):
+def _decisions(runtime, observed, native, by_run, now, *, refs=False):
     review = runtime.approval_review
     for raw, view, reason in observed:
         item = _fields(raw, "id", "kind", "revision", "work_id", "changeset_id", "discussion_id",
@@ -34,6 +34,8 @@ def _decisions(runtime, observed, native, by_run, now):
             yield dict(item, state="expired" if reason == "expired" else "unavailable",
                        reason=reason, waiting_on="unknown")
             continue
+        if refs:
+            item["ref"] = view["ref"]
         delegated = review.config.mode == "auto_review" and review.delegated(view)
         text = view.get("question") or view.get("reason") or view["arguments"].get("plan")
         yield dict(item, state="pending", waiting_on="runtime" if delegated else "maintainer",
@@ -44,7 +46,7 @@ def _decisions(runtime, observed, native, by_run, now):
         ref = view["ref"]
         run_id = ref["target"]["id"]
         stale = view["state"] == "expired" or expired(view.get("expires_at"), now)
-        yield dict(_fields(ref, "id", "revision"), kind=view["kind"], run_id=run_id,
+        yield dict(_fields(ref, "id", "revision"), **({"ref": ref} if refs else {}), kind=view["kind"], run_id=run_id,
                    work_id=by_run[run_id]["id"], expires_at=view.get("expires_at"),
                    state="expired" if stale else "pending", waiting_on="unknown" if stale else "maintainer",
                    preview=_display(view.get("question") or view.get("reason") or "", 200))
@@ -89,6 +91,27 @@ def _recovery(runtime, conn, work, item):
     return {"recovery_job_id": job["id"], "recovery_state": job["state"]}
 
 
+def _planning_eligible(runtime, conn, work, item, run, unavailable):
+    from .supervisor_coordination import recovery_run
+
+    if (not work.get("pause_requested") or work.get("cancel_requested")
+            or item.get("recovery_job_id") or item.get("recovery_unavailable")
+            or item.get("progress_unavailable") or work["id"] in unavailable):
+        return False
+    try:
+        # A new request will need these records to build its planning context.
+        if work.get("requirements_id"):
+            runtime.maintenance.store.get("requirements", work["requirements_id"], conn)
+        if not work.get("run_id"):
+            return True
+        # Only in-progress runs are sampled for native inbox requests.
+        native = run or recovery_run(runtime, work)
+        return bool(native.get("cleanup_complete"))
+    except RecordUnavailable:
+        item["recovery_unavailable"] = True
+        return False
+
+
 def _delivery(store, conn, work, item, waits):
     try:
         row = store.get("changesets", work["changeset_id"], conn)
@@ -113,7 +136,8 @@ def _delivery(store, conn, work, item, waits):
     return candidate
 
 
-def _work(runtime, conn, rows, runs, unavailable, waits, groups):
+def _work(runtime, conn, rows, runs, unavailable, waits, groups, *, coordinating=False):
+    from . import supervisor_coordination as coordination
     from .work_progress import matches
 
     delivery = runtime.maintenance and runtime.maintenance.delivery
@@ -158,6 +182,23 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups):
         if work.get("pause_requested") or run.get("status") == "paused":
             code = code or "work_paused"
             wait = "runtime" if item.get("recovery_state") in {"queued", "running"} else "maintainer"
+        if coordination.enabled(runtime):
+            directive = coordination.directive(runtime, conn, work)
+            if directive:
+                item["directive"] = directive
+                if not coordinating and directive["kind"] == "defer":
+                    wait = "supervisor"
+            if coordinating:
+                if work.get("pause_requested") or state == "approved":
+                    item["work_revision"] = work["revision"]
+                item["start_eligible"] = coordination.eligible(runtime.maintenance.store, work)
+                item["planning_eligible"] = _planning_eligible(runtime, conn, work, item, run, unavailable)
+                plan = work.get("recovery_plan") or {}
+                if (item.get("recovery_state") == "completed"
+                        and plan.get("job_id") == item.get("recovery_job_id")):
+                    item["recovery_preview"] = _display(plan.get("text", ""), 400)
+                item["preview"] = _display(work.get("prompt") or "", 240)
+                item["write_paths"] = [_display(p, 120) for p in (work.get("run_spec") or {}).get("write_paths", [])[:8]]
         if wid in unavailable or any(item.get(key) for key in UNAVAILABLE):
             wait = "unknown"
         item["waiting_on"] = wait
@@ -171,9 +212,19 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups):
         groups["work"].append(item)
 
 
-def _blockers(rows, snapshot, groups):
+def _blockers(rows, snapshot, groups, *, coordinating=False):
     opened = {(r["issue"]["code"], r["issue"]["target"]): r
               for r in rows("incidents", "json_extract(value,'$.state')='open'")}
+    # Manual requests live only in the operations queue. Match their occurrence
+    # and basis just as the worker does, including retries owned by maintenance.
+    unlinked = {r["id"]: r for r in opened.values() if not r.get("diagnosis_operation_id")}
+    if unlinked:
+        for op in rows("operations", "json_extract(value,'$.kind')='diagnose' AND "
+                       "json_extract(value,'$.state') IN ('queued','running')"):
+            incident = unlinked.get(op["payload"]["id"])
+            if incident and incidents.current(incident, op):
+                incident["diagnosis_operation_id"] = op["id"]
+                del unlinked[incident["id"]]
     candidates = {r["id"]: r["waiting_on"] for r in groups["deliveries"]}
     sources = {s["id"]: s["reason"] for s in snapshot["sources"]}
     for issue in snapshot["issues"]:
@@ -188,7 +239,10 @@ def _blockers(rows, snapshot, groups):
         match = opened.get((code, target))
         if match and incidents._evidence(match["issue"]) == incidents._evidence(issue):
             item.update(incident_id=match["id"], incident_revision=match["revision"],
+                        **({"diagnosis_basis": match.get("diagnosis_basis", 0)} if coordinating else {}),
                         **_fields(match, "diagnosis_operation_id", "assessment_job_id"))
+            if coordinating and match.get("assessment"):
+                item["diagnosis_preview"] = _display(match["assessment"].get("text", ""), 400)
             if match.get("error"):
                 item["diagnosis_error"] = _display(match["error"], 100)
         item["waiting_on"] = candidates.get(issue.get("changeset_id"), "unknown")
@@ -249,7 +303,9 @@ def _snapshot(runtime, conn, *, include_history=True):
     facts = health.snapshot(runtime, connection=conn, observed_decisions=observed,
                             native_sample=(native, unavailable))
     groups = {name: [] for name in SECTIONS}
-    groups["decisions"] = list(_decisions(runtime, observed, native, by_run, facts["observed_at"]))
+    from .supervisor_coordination import enabled
+    coordinating = not include_history and enabled(runtime)
+    groups["decisions"] = list(_decisions(runtime, observed, native, by_run, facts["observed_at"], refs=coordinating))
     waits = {}
     for item in groups["decisions"]:
         if item["state"] == "pending":
@@ -264,8 +320,8 @@ def _snapshot(runtime, conn, *, include_history=True):
             wait = waits.get(row["id"], wait)
         item.update(subject=_subject(row["subject"]), waiting_on=wait)
         groups["discussions"].append(item)
-    _work(runtime, conn, rows, runs, set(unavailable), waits, groups)
-    groups["blockers"].extend(_blockers(rows, facts, groups))
+    _work(runtime, conn, rows, runs, set(unavailable), waits, groups, coordinating=coordinating)
+    groups["blockers"].extend(_blockers(rows, facts, groups, coordinating=coordinating))
     changes = list(_changes(conn, owner)) if include_history else []
     groups["changes"] = changes[:HISTORY_LIMIT]
     header = _fields(facts, "service_id", "state", "operations_phase", "live", "ready")
@@ -324,7 +380,8 @@ def render_text(page):
                  f'#{subject["number"]}' if subject.get("number") else None,
                  row.get("id") or row.get("target"), row.get("work_id"), row.get("discussion_id"),
                  row.get("action_id"), row.get("changeset_id"), row.get("job_id"),
-                 row.get("incident_id"), row.get("recovery_job_id"), row.get("recovery_state"),
+                 row.get("incident_id"), row.get("diagnosis_operation_id"),
+                 row.get("recovery_job_id"), row.get("recovery_state"),
                  *(key for key in UNAVAILABLE if row.get(key)), row.get("delivery_inactive_reason"),
                  "waiting on " + row["waiting_on"] if row.get("waiting_on") else None,
                  row.get("preview") or row.get("message") or row.get("reason"),

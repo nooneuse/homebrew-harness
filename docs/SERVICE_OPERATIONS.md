@@ -103,6 +103,39 @@ The first command and `service.supervisor_status()` show the last accepted memor
 - With `job_state="failed"`, the previous memory stays intact. Inspect the failure and use `service.retry_job(job_id)` to retry the current job. Appending a message alone cannot bypass the retry policy.
 - `last_invalid_event` gives the section, ID and position of the latest skipped malformed input for investigation. Other inputs continue to be processed.
 
+## Supervisor coordination
+
+Coordination is a separate opt-in for a new repository maintenance service. Enabling only `supervisor` keeps B1 observation and memory. Merge the following fields into the external ServiceSpec to enable B2.
+
+```json
+{
+  "operations": {
+    "supervisor": true,
+    "supervisor_coordination": true,
+    "supervisor_max_delay_seconds": 3600
+  }
+}
+```
+
+The model can include an optional `actions` list in its final `service_propose` alongside `memory` and `next_check_at`. Reading evidence and preparing a proposal have no effects. At settlement the runtime checks the service, target versions and applicable authority against fresh observations. The local requests, receipts, memory and cursor commit together. Unrelated authorized work proceeds without waiting for a Supervisor response.
+
+| Action | Scope and effect |
+| --- | --- |
+| `diagnose` | Request an internal diagnosis of an open incident. Reuse the existing operations queue. Skip an incident already being diagnosed or assessed. |
+| `plan_recovery` | Request a plan for paused work after execution cleanup. The planner receives a labeled Supervisor suggestion. Existing plans and user pauses are preserved. The request cannot authorize execution. |
+| `prefer` | Give a ready Work precedence over others of equal priority. Preserve its stored priority and the concurrency limit. |
+| `defer` | Delay a new start for eligible work. Leave running tasks, user pauses and approvals alone. Other work can use the slot. |
+| `release` | Withdraw the Supervisor's own active preference or deferral by its exact directive ID. |
+| `brief` | Group 2–12 distinct pending maintainer decisions in a local summary. Keep each original inbox reference with its target, ID and revision. If any reference has changed, skip the whole brief. |
+
+A shift can propose up to 12 actions, with at most one per Work or incident and one brief. Each preference or deferral records its reason, source job and expiry in Unix seconds. The host sets the maximum duration from observation time (default one hour). A changed launch or authority invalidates the directive. Expiry works locally without a model call.
+
+The blockers view includes pending manual diagnoses for the current incident evidence. When an incident spans several rows, settlement checks all of them. Paused work can qualify for planning after a previous run has finished cleanup, including after failure. If its workspace is retired or required evidence becomes unavailable, the runtime skips that proposal and can still settle other actions.
+
+Dispatching a diagnosis or plan, claiming the plan, or advancing a Work revision alone does not wake the Supervisor. Results, failures and independent changes during reasoning still trigger observation. The next shift receives a compact copy of the receipts in `prior_receipts`. Retries and replacement shifts retain it until a shift settles successfully. The latest receipts remain available to operators.
+
+Use `homebrew-harness service overview SERVICE_ID --section work` to inspect active directives. Deferred work shows `waiting_on=supervisor`. Use `homebrew-harness service supervisor SERVICE_ID` or `service.supervisor_status()` for the latest action receipts and `last_brief`. An `applied` receipt for diagnosis or planning confirms dispatch. Follow its operation or job ID for the outcome. A `stale` receipt means the action did not apply. The brief is a historical summary. Recheck the inbox before deciding. No action sends a message, publishes a change, grants permission or answers a question.
+
 ## Health and operation records
 
 ```sh

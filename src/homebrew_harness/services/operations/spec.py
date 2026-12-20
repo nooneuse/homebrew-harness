@@ -29,6 +29,8 @@ def validate(raw):
         "upgrade_candidates": {},
         "diagnose_incidents": False,
         "supervisor": False,
+        "supervisor_coordination": False,
+        "supervisor_max_delay_seconds": 3600,
         "supervisor_model": None,
     }
     if not isinstance(raw, dict) or set(raw) - set(defaults):
@@ -39,6 +41,9 @@ def validate(raw):
         or type(value["diagnose_incidents"]) is not bool
     ):
         raise ValueError("Invalid operations mode or diagnosis policy.")
+    if type(value["supervisor_coordination"]) is not bool or (
+            value["supervisor_coordination"] and not value["supervisor"]):
+        raise ValueError("Supervisor coordination requires an enabled Supervisor and a Boolean opt-in.")
     model = value["supervisor_model"]
     if type(value["supervisor"]) is not bool or (model is not None and (
             not value["supervisor"] or not isinstance(model, str) or not model.strip())):
@@ -46,6 +51,7 @@ def validate(raw):
     for name, lo, hi in (
         ("operation_seconds", 1, 3600),
         ("health_seconds", 0.1, 60),
+        ("supervisor_max_delay_seconds", 1, 31536000),
         ("stale_seconds", 1, 86400),
         ("min_free_bytes", 0, 10**12),
         ("max_backup_bytes", 1, 2_000_000_000),

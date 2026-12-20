@@ -209,6 +209,9 @@ class JobContract:
                      "operator_request": self.job["input"].get("instruction", ""),
                      "current_run": self.job["input"].get("current_run"), "execution_authorized": False,
                      "execute_requested":self.job["input"].get("execute_requested",False)}
+            if self.job["input"].get("supervisor_job_id"):
+                value["supervisor_suggestion"] = value.pop("operator_request")
+                value["supervisor_job_id"] = self.job["input"]["supervisor_job_id"]
             if primary.get("changeset_id"):
                 candidate = self.store.get("changesets", primary["changeset_id"])
                 value["changeset_id"] = candidate["id"]
@@ -332,11 +335,16 @@ class JobContract:
 
     def instruction(self, loader):
         job_input = self.job.get("input") or {}
+        if self.kind == "supervisor" and job_input.get("coordination"):
+            from .supervisor_coordination import INSTRUCTION
+            return COMMON + INSTRUCTION
         skills = [loader.skills[n] for n in self.handler.skills if n in loader.skills]
         return (
             COMMON
             + self.handler.instruction
             + self.followup_instruction()
+            + (" This is a Supervisor suggestion, with no operator authorization to act."
+               if self.kind == "recovery_plan" and job_input.get("supervisor_job_id") else "")
             + (
                 " For an existing periodic PR whose exact published head fails CI due to a confirmed "
                 "target-base blocker, choose next_action=assess_integration. This asks for early assessment, "
