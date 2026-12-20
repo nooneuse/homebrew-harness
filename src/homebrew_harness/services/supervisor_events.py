@@ -48,7 +48,26 @@ def _project(offset, section, key, row):
     return event
 
 
-def _rows(conn, owner, after, limit):
+def _rows(conn, owner, after, limit, *, recent):
+    # Merge three ordered (section, owner, rowid) index ranges. A single OR
+    # query would sort the entire remaining history before returning one page.
+    # Recent previews have no cursor to advance. Skip unresolved echoes and
+    # unaccepted commands before they can displace real input from the window.
+    order = "DESC" if recent else "ASC"
+    fresh = conn.execute(
+        f"""SELECT rowid,section,key,value FROM records
+             WHERE owner=?1 AND rowid>?2 AND section='service_messages'
+           UNION ALL SELECT rowid,section,key,value FROM records
+             WHERE owner=?1 AND rowid>?2 AND section='service_events'
+               AND coalesce(json_extract(value,'$.echo'),'') IN ('','pending_echo')
+               AND (NOT ?5 OR json_extract(value,'$.echo') IS NOT 'pending_echo')
+           UNION ALL SELECT rowid,section,key,value FROM records
+             WHERE owner=?1 AND rowid>?2 AND section='service_commands'
+               AND json_extract(value,'$.method') IN (SELECT value FROM json_each(?3))
+               AND (NOT ?5 OR json_type(value,'$.result.accepted')='true')
+           ORDER BY 1 {order} LIMIT ?4""", (owner, after, json.dumps(_CONTROLS), limit, recent))
+    if recent:
+        return fresh
     # Read resolved holes first. Unresolved ones stay indexed for a later poll.
     late = conn.execute(
         """SELECT r.rowid,r.section,r.key,r.value FROM records p
@@ -57,29 +76,25 @@ def _rows(conn, owner, after, limit):
              (r.section='service_commands' AND json_extract(r.value,'$.result') IS NOT NULL) OR
              (r.section='service_events' AND json_extract(r.value,'$.echo') IS NOT 'pending_echo'))
            ORDER BY p.rowid LIMIT ?""", (_PENDING, owner, limit))
-    # Merge three ordered (section, owner, rowid) index ranges. A single OR
-    # query would sort the entire remaining history before returning one page.
-    fresh = conn.execute(
-        """SELECT rowid,section,key,value FROM records
-             WHERE owner=?1 AND rowid>?2 AND section='service_messages'
-           UNION ALL SELECT rowid,section,key,value FROM records
-             WHERE owner=?1 AND rowid>?2 AND section='service_events'
-               AND coalesce(json_extract(value,'$.echo'),'') IN ('','pending_echo')
-           UNION ALL SELECT rowid,section,key,value FROM records
-             WHERE owner=?1 AND rowid>?2 AND section='service_commands'
-               AND json_extract(value,'$.method') IN (SELECT value FROM json_each(?3))
-           ORDER BY 1 LIMIT ?4""", (owner, after, json.dumps(_CONTROLS), limit))
     return islice(chain(late, fresh), limit)
 
 
-def batch(conn, store, state):
+def batch(conn, store, state, *, preview_window=None):
     limits = current_limits()
     limit = min(100, limits.service_page_rows)
     # Leave space for the overview, model checkpoints and the eventual result.
     budget = min(64 * 1024, limits.storage_record_bytes // 4)
-    after = state.get("scanned", state["position"])
+    recent = preview_window == "recent"
+    after = 0 if recent else state.get("scanned", state["position"])
     data = {"events": [], "through": after, "defer": [], "settled": []}
-    for offset, section, key, raw in _rows(conn, "service:" + store.id, after, limit):
+    # Only previews need the extra row to distinguish a full page from truncation.
+    size_limit = limit + 1 if preview_window else limit
+    rows = _rows(conn, "service:" + store.id, after, size_limit, recent=recent)
+    truncated = False
+    for index, (offset, section, key, raw) in enumerate(rows):
+        if index == limit:
+            truncated = True
+            break
         row = json.loads(raw)
         if isinstance(row, dict) and _pending(section, row):
             data["defer"].append(offset)
@@ -89,6 +104,7 @@ def batch(conn, store, state):
                 if event:
                     size = len(json.dumps(event, ensure_ascii=False).encode()) + 2
                     if size > budget:
+                        truncated = True
                         if data["events"]:
                             break
                         raise ValueError("oversize input reference")
@@ -102,6 +118,10 @@ def batch(conn, store, state):
             if offset <= after:
                 data["settled"].append(offset)
         data["through"] = max(data["through"], offset)
+    if recent:
+        data["events"].reverse()
+    if preview_window:
+        data.update(event_window=preview_window, events_truncated=truncated)
     return data
 
 

@@ -182,7 +182,7 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups, *, coordinating
         if work.get("pause_requested") or run.get("status") == "paused":
             code = code or "work_paused"
             wait = "runtime" if item.get("recovery_state") in {"queued", "running"} else "maintainer"
-        if coordination.enabled(runtime):
+        if coordinating or coordination.enabled(runtime):
             directive = coordination.directive(runtime, conn, work)
             if directive:
                 item["directive"] = directive
@@ -287,7 +287,7 @@ def _changes(conn, owner):
             yield dict(item, id=key, kind="activity", sequence=row["sequence"], created_at=row["created_at"])
 
 
-def _snapshot(runtime, conn, *, include_history=True):
+def _snapshot(runtime, conn, *, include_history=True, dry_run=False):
     owner = "service:" + runtime.id
 
     def rows(kind, condition="1"):
@@ -304,7 +304,7 @@ def _snapshot(runtime, conn, *, include_history=True):
                             native_sample=(native, unavailable))
     groups = {name: [] for name in SECTIONS}
     from .supervisor_coordination import enabled
-    coordinating = not include_history and enabled(runtime)
+    coordinating = not include_history and (dry_run or enabled(runtime))
     groups["decisions"] = list(_decisions(runtime, observed, native, by_run, facts["observed_at"], refs=coordinating))
     waits = {}
     for item in groups["decisions"]:

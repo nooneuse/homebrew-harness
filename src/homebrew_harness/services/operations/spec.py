@@ -46,8 +46,8 @@ def validate(raw):
         raise ValueError("Supervisor coordination requires an enabled Supervisor and a Boolean opt-in.")
     model = value["supervisor_model"]
     if type(value["supervisor"]) is not bool or (model is not None and (
-            not value["supervisor"] or not isinstance(model, str) or not model.strip())):
-        raise ValueError("Choose a Boolean supervisor and an optional enabled supervisor_model profile.")
+            not isinstance(model, str) or not model.strip())):
+        raise ValueError("Choose a Boolean supervisor and an optional nonempty supervisor_model profile.")
     for name, lo, hi in (
         ("operation_seconds", 1, 3600),
         ("health_seconds", 0.1, 60),

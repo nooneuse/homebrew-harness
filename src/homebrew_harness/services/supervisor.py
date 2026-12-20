@@ -1,6 +1,7 @@
 """Local wake detection and durable, read-only Supervisor reasoning."""
 
 import time
+from itertools import islice
 
 from homebrew_harness.runtime.errors import failure_message_signature
 
@@ -10,6 +11,8 @@ from .protocol import fingerprint
 from .store import RecordUnavailable
 
 
+DRY_RUN = "supervisor_dry_run"
+KINDS = {"supervisor", DRY_RUN}
 SECTIONS = ("facts", "events", "changed", "removed")
 
 INSTRUCTION = """You are the repository Supervisor on a read-only shift. Compare the latest
@@ -134,6 +137,96 @@ def _ids(row):
             and (k in {"id", "target", "progress_ref"} or k.endswith("_id"))}
 
 
+def _payload(runtime, state, facts, hashes, batch, now, trigger, *, coordinating):
+    previous = state.get("accepted", {})
+    present = {fingerprint(_reference(row)) for row in facts}
+    payload = {
+        "observed_at": now, "trigger": trigger, "memory": state["memory"],
+        "next_check_at": state["next_check_at"], "facts": facts, **batch,
+        "changed": [i for i, digest in enumerate(hashes) if digest not in previous],
+        "removed": [ref for ref in previous.values() if fingerprint(ref) not in present],
+    }
+    if coordinating:
+        prior = state.get("receipts", []) if state.get("receipts_cursor") == state["cursor"] else []
+        payload.update(
+            coordination=True, max_delay_seconds=runtime.spec.operations["supervisor_max_delay_seconds"],
+            prior_receipts=[{k: v for k, v in receipt.items() if k not in {"reason", "summary", "refs"}}
+                            for receipt in prior],
+        )
+    return payload
+
+
+def enqueue_preview(runtime, conn, request_id):
+    from .overview import _snapshot
+
+    store = runtime.maintenance.store
+    state = _state(conn, store)
+    header, groups, now = _snapshot(runtime, conn, include_history=False, dry_run=True)
+    if header["state"] != "running" or header["operations_phase"] != "active":
+        raise ValueError("Run a Supervisor preview on an active, running service.")
+    facts = list(_facts(groups))
+    # A live shift owns its own frozen batch. Preview from committed progress
+    # without consuming it, or sample recent history on a never-enabled service.
+    pending = enabled(store) or state["cursor"] or state["position"] or state.get("scanned")
+    batch = supervisor_events.batch(conn, store, state, preview_window="pending" if pending else "recent")
+    data = _payload(runtime, state, facts, [_digest(row) for row in facts], batch,
+                    now, "manual", coordinating=True)
+    # A host command gets a separate durable job, never a live epoch or event commit.
+    job = store.job(conn, DRY_RUN, store.id, state["cursor"], data, DRY_RUN + ":" + fingerprint(request_id))
+    return {"dry_run": True, "job_id": job["id"], "observed_at": now}
+
+
+def finish_preview(store, conn, job, result):
+    # Only the enclosing job receives the result. Nothing here settles a shift.
+    actions = result.get("actions", [])
+    result["actions"] = coordination.preview(store, conn, job, actions) if actions else []
+    result["dry_run"] = True
+    return "completed"
+
+
+def _event_window(data):
+    # Previously saved previews have no truncation information.
+    if "event_window" not in data:
+        return {}
+    return {"event_window": data["event_window"], "events_truncated": data["events_truncated"],
+            "event_count": len(data["events"])}
+
+
+def preview_status(store, identity):
+    from homebrew_harness.runtime.limits import current_limits
+    from .protocol import response_size
+
+    job = store.job_get(identity)
+    if job["kind"] != DRY_RUN or job["target"] != store.id:
+        raise ValueError("Select a Supervisor dry-run job from this service.")
+    data = job["input"]
+    report = dict(dry_run=True, job_id=job["id"], state=job["state"], attempts=job["attempts"],
+                  observed_at=data["observed_at"], live_cursor_at_start=job["revision"], **_event_window(data))
+    if job["state"] == "failed":
+        report["error"] = _display(job.get("error_detail") or job.get("error") or "Preview failed", 400)
+    if job["state"] != "completed":
+        return report
+    result = job["result"]
+    report.update(result=result, completed_at=job["completed_at"])
+    # Keep large histories and agent checkpoints off the control connection.
+    targets = {n["target"] for n in result["memory"]} | {n["evidence"] for n in result["memory"]}
+    for action in result["actions"]:
+        targets.update(_ids(action))
+        targets.update(action.get("decision_ids", []))
+    relevant = (r for r in data["facts"] if _ids(r) & targets)
+    report["evidence"] = list(islice(relevant, 12)) if targets else preview(data)["overview_preview"]
+    report["events"] = data["events"][-5:]
+    report["sections"] = {key: len(data[key]) for key in SECTIONS}
+    report["read_full"] = "Read the jobs record by job_id with offset and limit."
+    limit = current_limits().control_frame_bytes
+    if response_size(store.id, report) > limit:
+        report.pop("events")
+        report.pop("evidence")
+        if response_size(store.id, report) > limit:
+            report.pop("result")
+    return report
+
+
 def observe(runtime, *, now=None):
     from .overview import _snapshot
 
@@ -186,21 +279,8 @@ def observe(runtime, *, now=None):
             state["last_invalid_event"] = batch.pop("last_invalid_event")
         if trigger:
             epoch = state["epoch"] + 1
-            previous = state.get("accepted", {})
-            present = {fingerprint(_reference(row)) for row in facts}
-            payload = {
-                "observed_at": now, "trigger": trigger, "memory": state["memory"],
-                "next_check_at": state["next_check_at"], "facts": facts, **batch,
-                "changed": [i for i, digest in enumerate(hashes) if digest not in previous],
-                "removed": [ref for ref in previous.values() if fingerprint(ref) not in present],
-            }
-            if coordination.enabled(runtime):
-                prior = state.get("receipts", []) if state.get("receipts_cursor") == state["cursor"] else []
-                payload.update(
-                    coordination=True, max_delay_seconds=runtime.spec.operations["supervisor_max_delay_seconds"],
-                    prior_receipts=[{k: v for k, v in receipt.items() if k not in {"reason", "summary", "refs"}}
-                                    for receipt in prior],
-                )
+            payload = _payload(runtime, state, facts, hashes, batch, now, trigger,
+                               coordinating=coordination.enabled(runtime))
             job = store.job(conn, "supervisor", store.id, epoch, payload, "supervisor:" + str(epoch))
             state.update(epoch=epoch, observed=signature, job_id=job["id"], trigger=trigger)
         elif batch is not None:
@@ -230,6 +310,7 @@ def preview(data):
         "sections": {key: len(data[key]) for key in SECTIONS},
         "removed_preview": data["removed"][:10],
         "latest_events": data["events"][-5:],
+        **_event_window(data),
         **({k: data[k] for k in ("prior_receipts", "max_delay_seconds")} if data.get("coordination") else {}),
         "overview_preview": [facts[i] for i in indices],
     }

@@ -23,6 +23,7 @@ from homebrew_harness.runtime.output import output_scope
 from .phase_output import evidence_file, has_pr_snapshot
 from .maintenance_spec import number
 from .job_contracts import JobContract
+from . import supervisor
 from .protocol import fingerprint
 from .record_pages import RecordPages
 
@@ -139,12 +140,10 @@ class ServiceAgent:
                 properties[name] = {
                     key: item for key, item in value.items() if key != "pattern"
                 }
-            if self.job and self.job["kind"] == "supervisor" and function.get("name") == "service_read":
-                from .supervisor import SECTIONS
-
+            if self.job and self.job["kind"] in supervisor.KINDS and function.get("name") == "service_read":
                 function["description"] = "Read a frozen Supervisor section. Continue with next_offset and expected_version."
                 properties["kind"] = {"type": "string", "enum": ["overview"]}
-                properties["identity"] = {"type": "string", "enum": list(SECTIONS)}
+                properties["identity"] = {"type": "string", "enum": list(supervisor.SECTIONS)}
                 function["parameters"]["required"] = ["kind", "identity"]
             if self.job and self.job["kind"] == "discussion" and function.get("name") == "service_propose":
                 stage = getattr(self, "stage", None)
@@ -1136,7 +1135,7 @@ class ServiceAgent:
             model_attempt_hook=self.model_attempt,
             yield_after_checkpoint=yield_after_checkpoint if self.yield_requested else None,
             stop_event=self.stop,
-            strict_tool_allowlist=kind == "supervisor",
+            strict_tool_allowlist=kind in supervisor.KINDS,
             tool_allowlist=frozenset(
                 {"service_read", "service_propose", "load_skill", "compact"}
             )

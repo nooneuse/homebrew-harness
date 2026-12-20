@@ -8,6 +8,7 @@ VERSION = 1
 MAX_FRAME = 256 * 1024
 SERVICE_ID = re.compile(r"svc_[0-9a-f]{32}\Z")
 MAINTENANCE_QUERIES = {
+    "supervisor_preview": {"id"},
     "work_record_read": {"id", "kind", "identity", "offset", "limit", "expected_version"},
     "work_sources": {"id"},
     "work_source_read": {
@@ -95,6 +96,7 @@ QUERY_METHODS = {
     "receipt": {"request_id"},
 }
 MAINTENANCE_COMMANDS = {
+    "supervisor_dry_run": set(),
     "work_continue": {"id", "revision", "action", "execution"},
     "work_apply_recovery": {"id", "revision", "job_id", "execution", "start"},
     "work_observe_target": {"id", "execution"},
@@ -180,6 +182,11 @@ def validate_method(method, payload):
         raise ValueError("Unknown control method or fields.")
 
 
+def validate_dry_run_id(request_id):
+    if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
+        raise ValueError("A dry-run request ID must contain 1 to 256 characters and cannot be blank.")
+
+
 def validate_envelope(value):
     if not isinstance(value, dict) or set(value) != {
         "version",
@@ -197,7 +204,9 @@ def validate_envelope(value):
         raise ValueError("Invalid service reference.")
     validate_method(value["method"], value["payload"])
     request_id = value["request_id"]
-    if request_id is not None and (
+    if value["method"] == "supervisor_dry_run":
+        validate_dry_run_id(request_id)
+    elif request_id is not None and (
         not isinstance(request_id, str) or not 1 <= len(request_id) <= 256
     ):
         raise ValueError("Invalid control request_id.")

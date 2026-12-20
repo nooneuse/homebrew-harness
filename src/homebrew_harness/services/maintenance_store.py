@@ -224,6 +224,9 @@ class MaintenanceStore:
             "next_attempt": 0,
         }
         value.update(service_id=self.id, checkpoint="service:" + self.id)
+        if kind == supervisor.DRY_RUN:
+            # A manual preview must not create an unbounded background retry loop.
+            value["attempt_limit"] = 1
         if kind == "incident":
             value["diagnosis_basis"] = self.get("incidents", target, conn).get("diagnosis_basis", 0)
         self.db._put(conn, "service_jobs_model", identity, value)
@@ -397,8 +400,8 @@ class MaintenanceStore:
             )
 
     def fail_target(self, conn, job):
-        if job["kind"] == "supervisor":
-            # The failed job is visible through supervisor_status and retry_job.
+        if job["kind"] in supervisor.KINDS:
+            # Supervisor failures stay on the job, outside maintenance reports.
             return
         if job["kind"] == "integration_assessment":
             from .delivery.periodic import fail
@@ -608,6 +611,8 @@ class MaintenanceStore:
         return None
 
     def job_get(self, identity):
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError("Supply a nonempty service job ID.")
         value = self.store.runtime.get("service_jobs_model", identity)
         if not value or value["service_id"] != self.id:
             raise ValueError("Unknown service job.")
@@ -863,7 +868,7 @@ class MaintenanceStore:
         with self.db.write() as conn:
             meta = self.store.guard(conn, self.header)
             current = self.db._get(conn, "service_jobs_model", job["id"])
-            if job["kind"] == "supervisor" and (not current or current.get("service_id") != self.id):
+            if job["kind"] in supervisor.KINDS and (not current or current.get("service_id") != self.id):
                 # Never recreate a vanished shift from a late worker result.
                 return {**job, "state": "stale"}
             if current["kind"] == "conversation" and current["state"] == "stopped":

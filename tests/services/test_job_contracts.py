@@ -279,6 +279,7 @@ class JobContracts(unittest.TestCase):
             "report": {"text": "Stored facts only."},
             "incident": {"text": "Recorded diagnosis."},
             "supervisor": {"memory": [], "next_check_at": None},
+            "supervisor_dry_run": {"memory": [], "next_check_at": None},
             "upgrade_assessment": {"text": "Recorded assessment."},
         }
         self.assertEqual(set(valid) | {"validation_plan"}, set(HANDLERS))
