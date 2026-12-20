@@ -87,6 +87,7 @@ class MaintenanceStore:
                 self.policy = saved
         self.delivery = None
         self.communication = None
+        self.service_runtime = None
 
     @cached_property
     def development_handoff(self):

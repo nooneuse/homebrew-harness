@@ -3,7 +3,7 @@
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from homebrew_harness import ServiceSpec
 from homebrew_harness.services import supervisor_coordination as coordination
@@ -74,6 +74,14 @@ class CoordinationTests(unittest.TestCase):
 
     def preference(self, work, kind="defer"):
         return dict(kind=kind, work_id=work["id"], reason="Same migration", expires_at=time.time() + 120)
+
+    def plan(self, work):
+        return dict(kind="plan_recovery", work_id=work["id"], reason="Inspect the prior attempt")
+
+    def assert_quiet(self):
+        status = self.service.supervisor_status()
+        self.manager.observe()
+        self.assertEqual(self.service.supervisor_status()["epoch"], status["epoch"])
 
     def test_explicit_opt_in_and_closed_contract(self):
         for policy in ({"supervisor_coordination": True}, {"supervisor": True, "supervisor_coordination": 1}):
@@ -161,8 +169,10 @@ class CoordinationTests(unittest.TestCase):
         action = dict(kind="plan_recovery", work_id=work["id"], reason="Preserve existing changes")
         receipt, = self.settle(self.shift(), action)
         self.assertFalse(receipt["execution_authorized"])
+        self.assert_quiet()
         plan = self.claim()
         self.assertEqual(plan["id"], receipt["job_id"])
+        self.assert_quiet()
         self.assertFalse(plan["input"]["execute_requested"])
         model_input = JobContract(self.store, plan).input()
         self.assertNotIn("operator_request", model_input)
@@ -190,8 +200,87 @@ class CoordinationTests(unittest.TestCase):
         self.assertEqual(operation["kind"], "diagnose")
         self.assertEqual(operation["payload"]["id"], action["incident_id"])
         self.assertEqual(self.store.get("incidents", action["incident_id"])["diagnosis_operation_id"], operation["id"])
+        self.assert_quiet()
+        running = self.manager.update(operation, state="running")
+        self.assert_quiet()
+        with patch("homebrew_harness.services.agent.ServiceAgent.run", side_effect=OSError("offline")):
+            with self.assertRaises(OSError):
+                self.manager.perform(running)
+        followup = self.shift()
+        self.assertTrue(any(r.get("diagnosis_error") for r in followup["input"]["facts"]))
         with self.assertRaises(ValueError):
-            JobContract(self.store, self.shift()).validate(dict(SLEEP, actions=[action]))
+            JobContract(self.store, followup).validate(dict(SLEEP, actions=[action]))
+
+    def test_historical_run_needs_cleanup_before_planning(self):
+        self.open()
+        work = self.work("failed", state="failed", pause_requested=True, run_id="prior")
+        run = dict(id="prior", status="failed", cleanup_complete=False)
+        with patch.object(self.runtime, "child_for") as child:
+            child.return_value.run_store.get.return_value = run
+            job = self.shift()
+            action = self.plan(work)
+            with self.assertRaises(ValueError):
+                JobContract(self.store, job).validate(dict(SLEEP, actions=[action]))
+            self.store.finish(job, SLEEP)
+            run["cleanup_complete"] = True
+            receipt, = self.settle(self.shift(), action)
+            self.assertEqual(receipt["state"], "applied")
+            self.assert_quiet()
+            plan = self.claim()
+            self.assertEqual(plan["input"]["current_run"]["id"], "prior")
+            self.assertFalse(plan["input"]["execute_requested"])
+            self.assert_quiet()
+            self.store.finish(plan, error=ValueError("planning failed"))
+            followup = self.shift()
+            self.assertIn("failed", [r.get("recovery_state") for r in followup["input"]["facts"]])
+
+    def test_unavailable_recovery_evidence_only_invalidates_affected_actions(self):
+        self.open()
+        retired = self.work("retired", state="review", pause_requested=True, run_id="old",
+                            run_workspace=str(self.project))
+        missing = self.work("requirements", pause_requested=True, requirements_id="req")
+        broken = self.work("unreadable", state="failed", pause_requested=True, run_id="broken")
+        other = self.work("ready")
+        with self.store.db.write() as conn:
+            self.store.put(conn, "requirements", {"id": "req"})
+        child = Mock()
+        child.run_store.get.side_effect = lambda i: dict(id=i, status="failed", cleanup_complete=True)
+        with patch.object(self.runtime, "child_for", return_value=child):
+            job = self.shift()
+            with self.store.db.write() as conn:
+                self.store.put(conn, "work", dict(retired, retired_workspaces=[str(self.project)]))
+                conn.execute("DELETE FROM records WHERE section='service_requirements' AND key='req'")
+            child.run_store.get.reset_mock()
+            child.run_store.get.side_effect = ValueError("missing Run")
+            note = dict(target=other["id"], evidence=other["id"], reason="Check", check_when="Ready")
+            result = self.store.finish(job, dict(SLEEP, memory=[note], actions=[
+                self.plan(retired), self.plan(missing), self.plan(broken), self.preference(other)]))
+            self.assertEqual([r["state"] for r in result["result"]["receipts"]],
+                             ["stale", "stale", "stale", "applied"])
+            child.run_store.get.assert_called_once_with("broken")
+            status = self.service.supervisor_status()
+            self.assertEqual((status["cursor"], status["memory"]), (job["revision"], [note]))
+            facts = self.shift()["input"]["facts"]
+            unavailable = [r for r in facts if r["section"] == "work" and r.get("recovery_unavailable")]
+            self.assertEqual({r["id"] for r in unavailable}, {retired["id"], missing["id"], broken["id"]})
+            self.assertFalse(any(r["planning_eligible"] for r in unavailable))
+
+    def test_run_lost_after_settlement_sample_does_not_abort_shift(self):
+        self.open()
+        work = self.work("active", state="in_progress", pause_requested=True, run_id="prior")
+        self.addCleanup(self.runtime.store.update_work, self.runtime.header, work["id"], state="failed")
+        other = self.work("other")
+        with patch.object(self.runtime, "child_for") as child:
+            child.return_value.requests.list.return_value = []
+            run = dict(id="prior", status="paused", cleanup_complete=True)
+            read = child.return_value.run_store.get
+            read.return_value = run
+            job = self.shift()
+            read.side_effect = [run, OSError("lost after sample")]
+            results = self.settle(job, self.plan(work), self.preference(other))
+            self.assertEqual([r["state"] for r in results], ["stale", "applied"])
+            self.assertNotIn("recovery_request", self.store.get("work", work["id"]))
+            self.assertEqual(self.service.supervisor_status()["cursor"], job["revision"])
 
     def test_brief_via_model_http_preserves_each_inbox_reference(self):
         self.open(automatic=True)
@@ -256,6 +345,116 @@ class CoordinationTests(unittest.TestCase):
         receipt, = self.settle(job, dict(kind="diagnose", incident_id=identity, reason="Check"))
         self.assertEqual(receipt["state"], "stale")
         self.assertEqual(list(self.runtime.store.runtime.items("service_operations")), ["manual"])
+
+    def test_manual_diagnosis_is_visible_only_for_current_evidence(self):
+        self.open()
+        self.hold(self.manager, "claim")
+        self.change(self.seed(), state="blocked", error="offline")
+        incidents.record(self.manager, self.manager.health_snapshot()["issues"])
+        identity = next(iter(self.runtime.store.runtime.items("service_incidents")))
+        operation = self.manager.enqueue("diagnose", {"id": identity}, "manual")
+        action = dict(kind="diagnose", incident_id=identity, reason="Check")
+        job = self.shift()
+        blocker = next(r for r in job["input"]["facts"] if r.get("incident_id") == identity)
+        self.assertEqual(blocker["diagnosis_operation_id"], operation["id"])
+        with self.assertRaises(ValueError):
+            JobContract(self.store, job).validate(dict(SLEEP, actions=[action]))
+        self.store.finish(job, SLEEP)
+        self.manager.update(operation, state="running", waiting_job_id="retry")
+        self.assert_quiet()
+        page = self.service.overview(section="blockers")
+        self.assertIn(operation["id"], [r.get("diagnosis_operation_id") for r in page["items"]])
+        with self.store.db.write() as conn:
+            incident = self.store.get("incidents", identity, conn)
+            self.store.put(conn, "incidents", dict(incident, diagnosis_basis=1, revision=1))
+        receipt, = self.settle(self.shift(), action)
+        self.assertEqual(receipt["state"], "applied")
+        self.assertNotEqual(receipt["operation_id"], operation["id"])
+
+    def test_diagnosis_rechecks_every_expanded_row_independent_of_order(self):
+        self.open()
+        self.hold(self.manager, "claim")
+        for name in ("first", "second"):
+            self.work(name, workspace_sync={"state": "pending"})
+        job = self.shift()
+        rows = [r for r in job["input"]["facts"] if r.get("code") == "workspace_synchronization_pending"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(coordination._targets(rows), coordination._targets(reversed(rows)))
+        action = dict(kind="diagnose", incident_id=rows[0]["incident_id"], reason="Check")
+        self.runtime.store.update_work(self.runtime.header, rows[0]["work_id"], workspace_sync={"state": "conflict"})
+        self.assertEqual(self.settle(job, action)[0]["state"], "stale")
+        self.assertEqual(self.settle(self.shift(), action)[0]["state"], "applied")
+        self.assert_quiet()
+
+    def test_delivery_inspection_losing_one_action_invalidates_diagnosis(self):
+        self.open()
+        self.hold(self.manager, "claim")
+        work = self.work("delivery", state="review")
+        with self.store.db.write() as conn:
+            for name in ("first", "second"):
+                self.store.put(conn, "actions", dict(id=name, state="unknown",
+                                                    work_id=work["id"], changeset_id="candidate"))
+        job = self.shift()
+        rows = [r for r in job["input"]["facts"] if r.get("code") == "delivery_inspection_required"]
+        self.assertEqual(len(rows), 2)
+        with self.store.db.write() as conn:
+            first = self.store.get("actions", rows[0]["action_id"], conn)
+            self.store.put(conn, "actions", dict(first, state="completed"))
+        action = dict(kind="diagnose", incident_id=rows[0]["incident_id"], reason="Inspect delivery")
+        self.assertEqual(self.settle(job, action)[0]["state"], "stale")
+        followup = self.shift()
+        self.assertIn(rows[0]["action_id"], [r.get("action_id") for r in followup["input"]["removed"]])
+
+    def test_dispatch_only_acknowledges_its_own_changes(self):
+        self.open()
+        self.hold(self.manager, "claim")
+        self.change(self.seed(), state="blocked", error="offline")
+        work = self.work("paused", pause_requested=True)
+        job = self.shift()
+        incident = next(r["incident_id"] for r in job["input"]["facts"] if r.get("incident_id"))
+        other = self.work("arrived during shift")
+        receipts = self.settle(job, self.plan(work), dict(kind="diagnose", incident_id=incident, reason="Check"))
+        self.assertEqual([r["state"] for r in receipts], ["applied", "applied"])
+        self.manager.observe()
+        status = self.service.supervisor_status()
+        self.assertEqual(status["epoch"], job["revision"] + 1)
+        data = self.store.job_get(status["job_id"])["input"]
+        self.assertEqual([data["facts"][i].get("id") for i in data["changed"]], [other["id"]])
+
+    def test_receipts_survive_supersession_then_leave_the_model_preview(self):
+        self.open()
+        work = self.work("one")
+        receipt, = self.settle(self.shift(), self.preference(work))
+        self.work("two")
+        superseded = self.shift()
+        self.work("three")
+        self.manager.observe()
+        self.assertEqual(self.store.finish(superseded, SLEEP)["state"], "stale")
+        current = self.claim()
+        for job in (superseded, current):
+            preview = JobContract(self.store, job).input()
+            self.assertEqual(preview["prior_receipts"][0]["directive_id"], receipt["directive_id"])
+        self.store.finish(current, SLEEP)
+        self.work("four")
+        self.assertEqual(JobContract(self.store, self.shift()).input()["prior_receipts"], [])
+        self.assertEqual(self.service.supervisor_status()["receipts"], [receipt])
+
+    def test_revision_alone_does_not_wake_but_still_invalidates_action(self):
+        self.open()
+        work = self.work("first")
+        job = self.shift()
+        self.runtime.store.update_work(self.runtime.header, work["id"], run_workspace=str(self.project))
+        self.assert_quiet()
+        self.assertEqual(self.settle(job, self.preference(work))[0]["state"], "stale")
+        self.assert_quiet()
+
+    def test_missing_runtime_cannot_apply_actions(self):
+        self.open()
+        work = self.work("one")
+        job = self.shift()
+        with patch.object(self.store, "service_runtime", None):
+            self.assertEqual(self.settle(job, self.preference(work))[0]["state"], "stale")
+        self.assertEqual(coordination.ready(self.runtime), [work])
 
     def test_checkouts_keep_existing_deferral_but_new_authority_drops_it(self):
         self.open()

@@ -107,6 +107,10 @@ homebrew-harness service job SERVICE_ID JOB_ID
 
 每次值班最多提交 12 项动作，同一工作或故障最多一项，简报最多一份。优先和暂缓建议都记录原因、来源任务和到期时间（Unix 秒）。宿主指定从观察时刻起算的最长期限，默认一小时。启动对象或授权改变后，原建议失效。到期时运行时自行解除限制，无需模型调用。
 
+阻塞概览会显示针对当前故障证据排队或执行中的人工诊断。同一故障涉及多行时，结算会逐行复核。已暂停的工作即使上次执行失败，只要完成了清理，也可以申请恢复规划。如果工作区已退役或必要证据无法读取，运行时会跳过这项规划，其他动作仍可结算。
+
+Supervisor 自己派发诊断或规划、规划被认领、工作修订号单独递增，都不会触发新班次。结果、失败以及推理期间出现的其他变化仍会唤醒 Supervisor。下一班通过 `prior_receipts` 收到精简回执。重试或班次被替换时继续传递，直到有一班成功结算。维护者仍可随时查看最近一组回执。
+
 通过 `homebrew-harness service overview SERVICE_ID --section work` 查看生效中的建议。暂缓工作显示 `waiting_on=supervisor`。通过 `homebrew-harness service supervisor SERVICE_ID` 或 `service.supervisor_status()` 查看最近一组动作回执和 `last_brief`。诊断或规划回执中的 `applied` 表示已派发，结果需按操作或任务 ID 追踪。`stale` 表示该动作未执行。简报保留生成时的引用，做决定前请重新核对收件箱。所有协调动作均无法发送消息、对外发布、授权或代答问题。
 
 ## 健康与操作记录

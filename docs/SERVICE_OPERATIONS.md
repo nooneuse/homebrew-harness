@@ -130,6 +130,10 @@ The model can include an optional `actions` list in its final `service_propose` 
 
 A shift can propose up to 12 actions, with at most one per Work or incident and one brief. Each preference or deferral records its reason, source job and expiry in Unix seconds. The host sets the maximum duration from observation time (default one hour). A changed launch or authority invalidates the directive. Expiry works locally without a model call.
 
+The blockers view includes pending manual diagnoses for the current incident evidence. When an incident spans several rows, settlement checks all of them. Paused work can qualify for planning after a previous run has finished cleanup, including after failure. If its workspace is retired or required evidence becomes unavailable, the runtime skips that proposal and can still settle other actions.
+
+Dispatching a diagnosis or plan, claiming the plan, or advancing a Work revision alone does not wake the Supervisor. Results, failures and independent changes during reasoning still trigger observation. The next shift receives a compact copy of the receipts in `prior_receipts`. Retries and replacement shifts retain it until a shift settles successfully. The latest receipts remain available to operators.
+
 Use `homebrew-harness service overview SERVICE_ID --section work` to inspect active directives. Deferred work shows `waiting_on=supervisor`. Use `homebrew-harness service supervisor SERVICE_ID` or `service.supervisor_status()` for the latest action receipts and `last_brief`. An `applied` receipt for diagnosis or planning confirms dispatch. Follow its operation or job ID for the outcome. A `stale` receipt means the action did not apply. The brief is a historical summary. Recheck the inbox before deciding. No action sends a message, publishes a change, grants permission or answers a question.
 
 ## Health and operation records

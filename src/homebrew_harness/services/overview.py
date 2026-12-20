@@ -91,6 +91,27 @@ def _recovery(runtime, conn, work, item):
     return {"recovery_job_id": job["id"], "recovery_state": job["state"]}
 
 
+def _planning_eligible(runtime, conn, work, item, run, unavailable):
+    from .supervisor_coordination import recovery_run
+
+    if (not work.get("pause_requested") or work.get("cancel_requested")
+            or item.get("recovery_job_id") or item.get("recovery_unavailable")
+            or item.get("progress_unavailable") or work["id"] in unavailable):
+        return False
+    try:
+        # A new request will need these records to build its planning context.
+        if work.get("requirements_id"):
+            runtime.maintenance.store.get("requirements", work["requirements_id"], conn)
+        if not work.get("run_id"):
+            return True
+        # Only in-progress runs are sampled for native inbox requests.
+        native = run or recovery_run(runtime, work)
+        return bool(native.get("cleanup_complete"))
+    except RecordUnavailable:
+        item["recovery_unavailable"] = True
+        return False
+
+
 def _delivery(store, conn, work, item, waits):
     try:
         row = store.get("changesets", work["changeset_id"], conn)
@@ -161,8 +182,6 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups, *, coordinating
         if work.get("pause_requested") or run.get("status") == "paused":
             code = code or "work_paused"
             wait = "runtime" if item.get("recovery_state") in {"queued", "running"} else "maintainer"
-        if wid in unavailable or any(item.get(key) for key in UNAVAILABLE):
-            wait = "unknown"
         if coordination.enabled(runtime):
             directive = coordination.directive(runtime, conn, work)
             if directive:
@@ -173,17 +192,15 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups, *, coordinating
                 if work.get("pause_requested") or state == "approved":
                     item["work_revision"] = work["revision"]
                 item["start_eligible"] = coordination.eligible(runtime.maintenance.store, work)
-                item["planning_eligible"] = bool(
-                    work.get("pause_requested") and not work.get("cancel_requested")
-                    and not item.get("recovery_job_id") and not item.get("recovery_unavailable")
-                    and not item.get("progress_unavailable") and wid not in unavailable
-                    and (not work.get("run_id") or run.get("cleanup_complete")))
+                item["planning_eligible"] = _planning_eligible(runtime, conn, work, item, run, unavailable)
                 plan = work.get("recovery_plan") or {}
                 if (item.get("recovery_state") == "completed"
                         and plan.get("job_id") == item.get("recovery_job_id")):
                     item["recovery_preview"] = _display(plan.get("text", ""), 400)
                 item["preview"] = _display(work.get("prompt") or "", 240)
                 item["write_paths"] = [_display(p, 120) for p in (work.get("run_spec") or {}).get("write_paths", [])[:8]]
+        if wid in unavailable or any(item.get(key) for key in UNAVAILABLE):
+            wait = "unknown"
         item["waiting_on"] = wait
         if code:
             blocker = (run.get("model_blocker") or {}) if code == "run_blocked" else {}
@@ -198,6 +215,16 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups, *, coordinating
 def _blockers(rows, snapshot, groups, *, coordinating=False):
     opened = {(r["issue"]["code"], r["issue"]["target"]): r
               for r in rows("incidents", "json_extract(value,'$.state')='open'")}
+    # Manual requests live only in the operations queue. Match their occurrence
+    # and basis just as the worker does, including retries owned by maintenance.
+    unlinked = {r["id"]: r for r in opened.values() if not r.get("diagnosis_operation_id")}
+    if unlinked:
+        for op in rows("operations", "json_extract(value,'$.kind')='diagnose' AND "
+                       "json_extract(value,'$.state') IN ('queued','running')"):
+            incident = unlinked.get(op["payload"]["id"])
+            if incident and incidents.current(incident, op):
+                incident["diagnosis_operation_id"] = op["id"]
+                del unlinked[incident["id"]]
     candidates = {r["id"]: r["waiting_on"] for r in groups["deliveries"]}
     sources = {s["id"]: s["reason"] for s in snapshot["sources"]}
     for issue in snapshot["issues"]:
@@ -353,7 +380,8 @@ def render_text(page):
                  f'#{subject["number"]}' if subject.get("number") else None,
                  row.get("id") or row.get("target"), row.get("work_id"), row.get("discussion_id"),
                  row.get("action_id"), row.get("changeset_id"), row.get("job_id"),
-                 row.get("incident_id"), row.get("recovery_job_id"), row.get("recovery_state"),
+                 row.get("incident_id"), row.get("diagnosis_operation_id"),
+                 row.get("recovery_job_id"), row.get("recovery_state"),
                  *(key for key in UNAVAILABLE if row.get(key)), row.get("delivery_inactive_reason"),
                  "waiting on " + row["waiting_on"] if row.get("waiting_on") else None,
                  row.get("preview") or row.get("message") or row.get("reason"),
