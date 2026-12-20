@@ -25,7 +25,7 @@ def _subject(value):
             if isinstance(v, (str, int))}
 
 
-def _decisions(runtime, observed, native, by_run, now):
+def _decisions(runtime, observed, native, by_run, now, *, refs=False):
     review = runtime.approval_review
     for raw, view, reason in observed:
         item = _fields(raw, "id", "kind", "revision", "work_id", "changeset_id", "discussion_id",
@@ -34,6 +34,8 @@ def _decisions(runtime, observed, native, by_run, now):
             yield dict(item, state="expired" if reason == "expired" else "unavailable",
                        reason=reason, waiting_on="unknown")
             continue
+        if refs:
+            item["ref"] = view["ref"]
         delegated = review.config.mode == "auto_review" and review.delegated(view)
         text = view.get("question") or view.get("reason") or view["arguments"].get("plan")
         yield dict(item, state="pending", waiting_on="runtime" if delegated else "maintainer",
@@ -44,7 +46,7 @@ def _decisions(runtime, observed, native, by_run, now):
         ref = view["ref"]
         run_id = ref["target"]["id"]
         stale = view["state"] == "expired" or expired(view.get("expires_at"), now)
-        yield dict(_fields(ref, "id", "revision"), kind=view["kind"], run_id=run_id,
+        yield dict(_fields(ref, "id", "revision"), **({"ref": ref} if refs else {}), kind=view["kind"], run_id=run_id,
                    work_id=by_run[run_id]["id"], expires_at=view.get("expires_at"),
                    state="expired" if stale else "pending", waiting_on="unknown" if stale else "maintainer",
                    preview=_display(view.get("question") or view.get("reason") or "", 200))
@@ -113,7 +115,8 @@ def _delivery(store, conn, work, item, waits):
     return candidate
 
 
-def _work(runtime, conn, rows, runs, unavailable, waits, groups):
+def _work(runtime, conn, rows, runs, unavailable, waits, groups, *, coordinating=False):
+    from . import supervisor_coordination as coordination
     from .work_progress import matches
 
     delivery = runtime.maintenance and runtime.maintenance.delivery
@@ -160,6 +163,27 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups):
             wait = "runtime" if item.get("recovery_state") in {"queued", "running"} else "maintainer"
         if wid in unavailable or any(item.get(key) for key in UNAVAILABLE):
             wait = "unknown"
+        if coordination.enabled(runtime):
+            directive = coordination.directive(runtime, conn, work)
+            if directive:
+                item["directive"] = directive
+                if not coordinating and directive["kind"] == "defer":
+                    wait = "supervisor"
+            if coordinating:
+                if work.get("pause_requested") or state == "approved":
+                    item["work_revision"] = work["revision"]
+                item["start_eligible"] = coordination.eligible(runtime.maintenance.store, work)
+                item["planning_eligible"] = bool(
+                    work.get("pause_requested") and not work.get("cancel_requested")
+                    and not item.get("recovery_job_id") and not item.get("recovery_unavailable")
+                    and not item.get("progress_unavailable") and wid not in unavailable
+                    and (not work.get("run_id") or run.get("cleanup_complete")))
+                plan = work.get("recovery_plan") or {}
+                if (item.get("recovery_state") == "completed"
+                        and plan.get("job_id") == item.get("recovery_job_id")):
+                    item["recovery_preview"] = _display(plan.get("text", ""), 400)
+                item["preview"] = _display(work.get("prompt") or "", 240)
+                item["write_paths"] = [_display(p, 120) for p in (work.get("run_spec") or {}).get("write_paths", [])[:8]]
         item["waiting_on"] = wait
         if code:
             blocker = (run.get("model_blocker") or {}) if code == "run_blocked" else {}
@@ -171,7 +195,7 @@ def _work(runtime, conn, rows, runs, unavailable, waits, groups):
         groups["work"].append(item)
 
 
-def _blockers(rows, snapshot, groups):
+def _blockers(rows, snapshot, groups, *, coordinating=False):
     opened = {(r["issue"]["code"], r["issue"]["target"]): r
               for r in rows("incidents", "json_extract(value,'$.state')='open'")}
     candidates = {r["id"]: r["waiting_on"] for r in groups["deliveries"]}
@@ -188,7 +212,10 @@ def _blockers(rows, snapshot, groups):
         match = opened.get((code, target))
         if match and incidents._evidence(match["issue"]) == incidents._evidence(issue):
             item.update(incident_id=match["id"], incident_revision=match["revision"],
+                        **({"diagnosis_basis": match.get("diagnosis_basis", 0)} if coordinating else {}),
                         **_fields(match, "diagnosis_operation_id", "assessment_job_id"))
+            if coordinating and match.get("assessment"):
+                item["diagnosis_preview"] = _display(match["assessment"].get("text", ""), 400)
             if match.get("error"):
                 item["diagnosis_error"] = _display(match["error"], 100)
         item["waiting_on"] = candidates.get(issue.get("changeset_id"), "unknown")
@@ -249,7 +276,9 @@ def _snapshot(runtime, conn, *, include_history=True):
     facts = health.snapshot(runtime, connection=conn, observed_decisions=observed,
                             native_sample=(native, unavailable))
     groups = {name: [] for name in SECTIONS}
-    groups["decisions"] = list(_decisions(runtime, observed, native, by_run, facts["observed_at"]))
+    from .supervisor_coordination import enabled
+    coordinating = not include_history and enabled(runtime)
+    groups["decisions"] = list(_decisions(runtime, observed, native, by_run, facts["observed_at"], refs=coordinating))
     waits = {}
     for item in groups["decisions"]:
         if item["state"] == "pending":
@@ -264,8 +293,8 @@ def _snapshot(runtime, conn, *, include_history=True):
             wait = waits.get(row["id"], wait)
         item.update(subject=_subject(row["subject"]), waiting_on=wait)
         groups["discussions"].append(item)
-    _work(runtime, conn, rows, runs, set(unavailable), waits, groups)
-    groups["blockers"].extend(_blockers(rows, facts, groups))
+    _work(runtime, conn, rows, runs, set(unavailable), waits, groups, coordinating=coordinating)
+    groups["blockers"].extend(_blockers(rows, facts, groups, coordinating=coordinating))
     changes = list(_changes(conn, owner)) if include_history else []
     groups["changes"] = changes[:HISTORY_LIMIT]
     header = _fields(facts, "service_id", "state", "operations_phase", "live", "ready")

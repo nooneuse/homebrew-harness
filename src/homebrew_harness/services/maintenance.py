@@ -19,6 +19,7 @@ class Maintenance:
         self.store = MaintenanceStore(
             runtime.store, runtime.header, runtime.spec.maintenance
         )
+        self.store.service_runtime = runtime
         self.stop = threading.Event()
         self.finished = threading.Event()
         self.sources = {}

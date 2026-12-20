@@ -534,8 +534,12 @@ class ServiceRuntime:
         if meta["state"] == "running":
             self.store.poll_schedules(self.header)
         pending = self._pending_recovery(meta)
+        from . import supervisor_coordination as coordination
+
         if self.spec.workspace_mode == "shared":
             work = pending or self.store.next_work(self.id)
+            if not pending and work and work["state"] == "approved" and coordination.enabled(self):
+                work = next(iter(coordination.ready(self)), None)
             if work is None:
                 if meta.get("active_work"):
                     self.store.update(self.header, active_work=None, active_run=None, active_works=[])
@@ -585,7 +589,7 @@ class ServiceRuntime:
             # The Work queue limit already bounds outstanding Work. Waiting
             # Runs must not consume an additional admission quota.
             if actively_running < self.spec.max_concurrent_works:
-                for work in self.store.ready_works(self.id):
+                for work in coordination.ready(self):
                     if advance(work) or (
                         work["id"] in failures
                         and self.store.work(work["id"], self.id)["state"] == "in_progress"
@@ -739,6 +743,11 @@ class ServiceRuntime:
             if current["state"] not in {"approved", "in_progress"}:
                 return None
             if child is not None and str(child.workdir) != (current.get("run_workspace") or self.spec.workspace):
+                return None
+            # The isolated checkout can release the control lock between
+            # ready-list selection and native admission.
+            from .supervisor_coordination import directive
+            if (directive(self, conn, current) or {}).get("kind") == "defer":
                 return None
             state = self._launch_state(meta, current)
             if state == "in_progress" and self.spec.workspace_mode == "isolated":
@@ -1147,7 +1156,7 @@ class ServiceRuntime:
                 child = self.child_for(work)
                 if run_states is not None:
                     run = child.run_store.get(run_id)
-                    run_states[run_id] = {k: run.get(k) for k in ("status", "model_blocker")}
+                    run_states[run_id] = {k: run.get(k) for k in ("status", "model_blocker", "cleanup_complete")}
                 rows = child.requests.list(target=ExecutionRef("run", run_id))
                 if timestamps is not None:
                     for row in rows:

@@ -80,6 +80,35 @@ homebrew-harness service job SERVICE_ID JOB_ID
 - `job_state="failed"` 时保留上次记忆。排查后可用 `service.retry_job(job_id)` 重试当前任务。单纯追加消息不会绕过失败重试策略。
 - `last_invalid_event` 记录最近一次跳过的异常输入的来源、编号和位置，方便核对原始记录。其余输入继续处理。
 
+## Supervisor 受控协调
+
+新建仓库维护服务时，可在外部 ServiceSpec 中单独开启协调。只开启 `supervisor` 会保留 B1 的观察和值班记忆能力。要启用 B2，请合入以下配置。
+
+```json
+{
+  "operations": {
+    "supervisor": true,
+    "supervisor_coordination": true,
+    "supervisor_max_delay_seconds": 3600
+  }
+}
+```
+
+模型可以在最终的 `service_propose` 中，与 `memory` 和 `next_check_at` 一起提交可选的 `actions` 列表。查询和拟定建议不会触发动作。提交时，运行时重新核对服务状态、目标版本及适用授权。内部请求、回执、记忆和游标在同一事务内落盘。其他已授权工作照常推进，无需等待 Supervisor 答复。
+
+| 动作 | 范围与效果 |
+| --- | --- |
+| `diagnose` | 通过现有运维队列为未解决的故障请求内部诊断。已有诊断任务或结论时跳过。 |
+| `plan_recovery` | 为已暂停且完成执行清理的工作请求恢复规划。规划模型能识别建议来自 Supervisor。保留现有规划和用户暂停状态，不授予执行权限。 |
+| `prefer` | 让就绪工作在同优先级中靠前，保留原优先级和并发上限。 |
+| `defer` | 暂缓符合条件的工作启动。其他工作仍可使用空出的执行机会。不会打断运行中的任务或改写暂停、审批状态。 |
+| `release` | 凭准确的指令 ID 撤销 Supervisor 自己仍然有效的优先或暂缓建议。 |
+| `brief` | 将 2–12 项不同的维护者待决事项归并为本地简报，逐项保留收件箱原始引用的目标、ID 和修订号。任一引用变化时，整份简报跳过。 |
+
+每次值班最多提交 12 项动作，同一工作或故障最多一项，简报最多一份。优先和暂缓建议都记录原因、来源任务和到期时间（Unix 秒）。宿主指定从观察时刻起算的最长期限，默认一小时。启动对象或授权改变后，原建议失效。到期时运行时自行解除限制，无需模型调用。
+
+通过 `homebrew-harness service overview SERVICE_ID --section work` 查看生效中的建议。暂缓工作显示 `waiting_on=supervisor`。通过 `homebrew-harness service supervisor SERVICE_ID` 或 `service.supervisor_status()` 查看最近一组动作回执和 `last_brief`。诊断或规划回执中的 `applied` 表示已派发，结果需按操作或任务 ID 追踪。`stale` 表示该动作未执行。简报保留生成时的引用，做决定前请重新核对收件箱。所有协调动作均无法发送消息、对外发布、授权或代答问题。
+
 ## 健康与操作记录
 
 ```sh

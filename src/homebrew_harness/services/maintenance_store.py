@@ -228,7 +228,7 @@ class MaintenanceStore:
         self.db._put(conn, "service_jobs_model", identity, value)
         return value
 
-    def request_recovery(self, conn, payload, request_id, native):
+    def request_recovery(self, conn, payload, request_id, native, *, supervisor_job_id=None):
         from .job_contracts import work_context
         work = self.get("work", payload["id"], conn)
         if work["revision"] != payload["revision"] or work.get("cancel_requested") or not work.get("pause_requested"):
@@ -243,9 +243,13 @@ class MaintenanceStore:
             text(instruction, "recovery instruction")
         basis = fingerprint(work_context(self, work, conn))
         observed = {k: native.get(k) for k in ("id", "status", "episode", "last_outcome", "cleanup_complete", "deadline_at")} if native else None
-        job = self.job(conn, "recovery_plan", work["id"], work["requirements_revision"],
-                       {"basis": basis, "instruction": instruction, "current_run": observed, "execute_requested": execute},
-                       "recovery-plan:" + request_id)
+        data = {"basis": basis, "instruction": instruction, "current_run": observed, "execute_requested": execute}
+        if supervisor_job_id:
+            if execute:
+                raise ValueError("Supervisor can request only a recovery plan.")
+            data["supervisor_job_id"] = supervisor_job_id
+        job = self.job(conn, "recovery_plan", work["id"], work["requirements_revision"], data,
+                       ("supervisor-recovery:" if supervisor_job_id else "recovery-plan:") + request_id)
         work.update(recovery_request={"job_id": job["id"], "basis": basis, "request_id": request_id}, revision=work["revision"] + 1)
         self.db._put(conn, "service_work", work["id"], work)
         self.changed(conn, work["id"])
