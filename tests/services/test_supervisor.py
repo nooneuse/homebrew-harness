@@ -318,3 +318,25 @@ class SupervisorTests(unittest.TestCase):
         self.assertNotIn("abcdefghijklmnop", events[0]["preview"])
         self.manager.observe()
         self.assertEqual(service.supervisor_status(), status)
+
+    def test_new_message_during_model_call_is_delivered_on_the_next_shift(self):
+        service = self.begin()
+        self.peer.hold = threading.Event()
+        self.addCleanup(self.peer.hold.set)
+        self.peer.proposals = [SLEEP, SLEEP]
+        for name in ("first", "second"):
+            with self.store.db.write() as conn:
+                self.store.put(conn, "messages", dict(id=name, text=name, state="completed"))
+            self.manager.observe()
+            eventually(lambda: len(self.peer.models) == 1, 10)
+            self.assertEqual(service.supervisor_status()["epoch"], 1)
+        self.peer.hold.set()
+        first = self.completed(1)
+        self.manager.observe()
+        second = self.completed(2)
+        for status, name in ((first, "first"), (second, "second")):
+            data = self.store.job_get(status["job_id"])["input"]
+            self.assertEqual([e["id"] for e in data["events"]], [name])
+        self.manager.observe()
+        self.assertEqual(service.supervisor_status(), second)
+        self.assertEqual(len(self.peer.models), 2)
