@@ -1,21 +1,28 @@
 """Deterministic liveness, execution readiness and progress facts; no model calls."""
 
+from contextlib import nullcontext
 import json
 import shutil
 import time
 
 
-def snapshot(runtime):
+def snapshot(runtime, *, connection=None, observed_decisions=None, native_sample=None):
     from ..communication.health import progress
 
-    meta = runtime.store.get(runtime.id)
+    def reading():
+        return nullcontext(connection) if connection is not None else runtime.store.db.connection()
+
+    meta = (runtime.store.get(runtime.id) if connection is None else
+            runtime.store.db._get(connection, "service_meta", runtime.id))
     now = time.time()
     counts = {}
     maintenance = runtime.maintenance
     communication = getattr(maintenance, "communication", None)
-    with runtime.store.db.connection() as conn:
+    delivery = maintenance.delivery if maintenance else None
+    with reading() as conn:
         # Counts, publication actions and discussions must describe one snapshot.
-        conn.execute("BEGIN")
+        if connection is None:
+            conn.execute("BEGIN")
         for section in (
             "service_work",
             "service_decisions",
@@ -47,8 +54,10 @@ def snapshot(runtime):
             "AND json_extract(value,'$.handoff_failure.revision')=json_extract(value,'$.revision')",
             ("service:" + runtime.id,),
         ).fetchall()
-        delivery_blockers = [json.loads(raw) for raw, in conn.execute(
-            "SELECT candidate.value FROM records AS candidate JOIN records AS work "
+        # A Work can retain its previous candidate while a replacement is prepared.
+        delivery_blockers = []
+        for raw, work in conn.execute(
+            "SELECT candidate.value,work.value FROM records AS candidate JOIN records AS work "
             "ON work.section='service_work' AND work.owner=candidate.owner "
             "AND work.key=json_extract(candidate.value,'$.work_id') "
             "AND json_extract(work.value,'$.changeset_id')=candidate.key "
@@ -56,15 +65,20 @@ def snapshot(runtime):
             "WHERE candidate.section='service_changesets' AND candidate.owner=? "
             "AND (json_extract(candidate.value,'$.state') IN ('failed','quality_failed','blocked','verification_blocked','repair_waiting','repair_waiting_authority','publication_denied','publication_attention','publication_failed') "
             "OR json_extract(candidate.value,'$.error')='delivery_action_denied')",
-            ("service:" + runtime.id,))]
+            ("service:" + runtime.id,)):
+            row = json.loads(raw)
+            if delivery and delivery.store.inactive_reason(row, json.loads(work)) is None:
+                delivery_blockers.append(row)
 
     free = shutil.disk_usage(runtime.store.root).free
-    delivery = maintenance.delivery if maintenance else None
     from homebrew_harness.services.request_views import summary
-    decisions = summary(maintenance) if maintenance else {"actionable": 0, "unavailable": 0, "unavailable_examples": [], "oldest_actionable": None}
+    decisions = summary(maintenance, connection=connection, observed=observed_decisions) if maintenance else {"actionable": 0, "unavailable": 0, "unavailable_examples": [], "oldest_actionable": None}
     pending = decisions["oldest_actionable"]
-    unavailable = []
-    native, _ = runtime.native_requests(unavailable=unavailable)
+    if native_sample is None:
+        unavailable = []
+        native, _ = runtime.native_requests(unavailable=unavailable)
+    else:
+        native, unavailable = native_sample
     native_pending = any(r["state"] == "pending" and
                          (r.get("expires_at") is None or r["expires_at"] > now)
                          for r in native)
@@ -78,7 +92,7 @@ def snapshot(runtime):
     for row in delivery_blockers:
         denial = None
         if row.get("denied_request_id") and row.get("error") == "delivery_action_denied":
-            with runtime.store.db.connection() as conn:
+            with reading() as conn:
                 value = conn.execute(
                     "SELECT value FROM records WHERE section='approval_reviews' AND owner=? "
                     "AND json_extract(value,'$.request_id')=? AND json_extract(value,'$.state')='denied' "
@@ -118,7 +132,7 @@ def snapshot(runtime):
     for row in sources:
         if row.get("error"):
             issues.append({"code": "source_failed", "target": row["id"]})
-    with runtime.store.db.connection() as conn:
+    with reading() as conn:
         sync_count = conn.execute(
             "SELECT count(*) FROM records WHERE section='service_work' AND owner=? AND json_extract(value,'$.workspace_sync.state') IN ('pending','conflict')",
             ("service:" + runtime.id,),

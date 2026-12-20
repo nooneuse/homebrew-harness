@@ -35,6 +35,45 @@ Backup and candidate paths remain outside the project and private control direct
 
 `mode="isolated"` requires actual ContainerBackend evidence for candidate runtime tests. Explicit `local` mode supports trusted, credential-free test fixtures with native execution. Fees remain provider-managed; deadlines and bounded attempts control execution.
 
+## Repository overview
+
+Use `overview` to see what is waiting and where to find the evidence. CLI, Text UI (omit the service ID), Python and remote clients share this read-only query. It makes no model calls, polls no platform and grants no authority.
+
+```sh
+homebrew-harness service overview SERVICE_ID
+homebrew-harness service overview SERVICE_ID --section deliveries --json
+homebrew-harness service overview SERVICE_ID --section blockers --limit 10
+```
+
+Each page has service state, pause scope, health, counts across all sections, and a shared `version`. The default `all` view lists blockers first. Use a section to focus on one question.
+
+| Section | What to check |
+| --- | --- |
+| `blockers` | Health issues, affected actions and workspaces, paused or failed work, blocked Runs and operations. Follow incident and recovery job IDs only when the evidence still matches. |
+| `decisions` | Service and active Run requests. Only `pending` requests await a decision. Recheck `expired` and `unavailable` records in the inbox before acting. |
+| `work` | Open and recoverable work with requirements revision, Run, progress and current candidate references. |
+| `deliveries` | Current candidates and linked PRs. A PR waiting on external CI can be healthy. |
+| `discussions` | Active threads, their input revisions and associated work. |
+| `changes` | Up to 100 recent activity records, source events and accepted submission, pause, resume, retry or cancellation receipts in reverse insertion order. `history_has_more` flags older records. This window provides context and can contain several records for one change. |
+
+`waiting_on` records the observed dependency, such as `maintainer`, `participant`, `reviewer`, `runtime` or `external_ci`. An uncertain dependency is `unknown`. Check service pause scope separately. Inspect details through `service.work.get(id)`, `service.delivery(id)`, `service.discussion(id)`, `service.record("incidents", id)` or `service.operation(id)`. Previews are short and may still contain private content.
+
+Read each object's `waiting_on` independently. A paused Work waits for its maintainer while a delegated approval can still wait for the runtime. If a current recovery job is queued or running, the Work waits for the runtime. When evidence is missing, the Work reports `unknown` and flags the affected reference with `delivery_unavailable`, `progress_unavailable` or `recovery_unavailable`. Other records remain readable. Shared database failures still fail the query.
+
+Health, incident observation and the overview ignore failures from candidates tied to earlier requirements or handoffs. A policy change, cancellation request or revoked authority appears on the Work as `delivery_inactive_reason`. These checks do not discard the previous candidate or modify any approval.
+
+```python
+page = service.overview(section="blockers")
+version = page["version"]
+items = list(page["items"])
+while page["next_cursor"] is not None:
+    page = service.overview(section="blockers", cursor=page["next_cursor"],
+                            expected_version=version)
+    items.extend(page["items"])
+```
+
+Keep the section fixed and pass the first version with every nonzero cursor. The CLI prints continuation flags. Pages default to 20 items, allow up to 100 and may be shorter to fit the control frame. `details_omitted` flags an abbreviated item. Discard partial results and restart at zero on a version mismatch, including after a service restart. A page reads one Service database snapshot and samples child Run stores independently. The version covers the projected facts across sections and the service generation. Observation time alone does not invalidate it.
+
 ## Health and operation records
 
 ```sh
