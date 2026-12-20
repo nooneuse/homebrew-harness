@@ -17,7 +17,7 @@ from tests.services import test_supervisor as fixture
 SLEEP = fixture.SLEEP
 
 
-class CoordinationTests(unittest.TestCase):
+class CoordinationFixture:
     setUp = fixture.SupervisorTests.setUp
     start = fixture.SupervisorTests.start
     completed = fixture.SupervisorTests.completed
@@ -83,6 +83,8 @@ class CoordinationTests(unittest.TestCase):
         self.manager.observe()
         self.assertEqual(self.service.supervisor_status()["epoch"], status["epoch"])
 
+
+class CoordinationTests(CoordinationFixture, unittest.TestCase):
     def test_explicit_opt_in_and_closed_contract(self):
         for policy in ({"supervisor_coordination": True}, {"supervisor": True, "supervisor_coordination": 1}):
             with self.assertRaises(ValueError):

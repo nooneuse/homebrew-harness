@@ -4,6 +4,7 @@ import argparse
 import json
 import shlex
 import sys
+import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -313,9 +314,14 @@ def commands(parser, *, attach=True):
     decide.add_argument("identity")
     _decision_arguments(decide, "REQUEST_ID")
     decide.add_argument("--revision", type=int, default=0)
-    supervisor = actions.add_parser("supervisor", help="Inspect Supervisor memory and the next check.")
+    supervisor = actions.add_parser("supervisor", help="Inspect live memory or preview coordination.")
     if attach:
         supervisor.add_argument("service_id")
+    mode = supervisor.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Request a model preview without applying actions.")
+    mode.add_argument("--preview", metavar="JOB_ID", help="Read a previous dry run without calling the model.")
+    supervisor.add_argument("--request-id", help="Reuse this ID to retrieve the same dry run.")
+    supervisor.add_argument("--wait", type=int, metavar="SECONDS", help="Wait for a preview (default 30s for new runs).")
     from .overview import SECTIONS
 
     overview = actions.add_parser("overview", help="Inspect current work, waits and recent changes.")
@@ -630,7 +636,20 @@ def _render_command(value, args):
 
 def operate(service, args, *, inbox_snapshot=None, inbox_requests=None):
     if args.command == "supervisor":
-        return service.supervisor_status()
+        if args.request_id is not None and not args.dry_run:
+            raise ValueError("Use --request-id with --dry-run.")
+        if args.wait is not None and (args.wait < 0 or not (args.dry_run or args.preview)):
+            raise ValueError("Use a nonnegative --wait with --dry-run or --preview.")
+        if not args.dry_run and not args.preview:
+            return service.supervisor_status()
+        identity = args.preview or service.supervisor_dry_run(request_id=args.request_id)["job_id"]
+        wait = args.wait if args.wait is not None else (30 if args.dry_run else 0)
+        started = time.monotonic()
+        while True:
+            report = service.supervisor_preview(identity)
+            if report["state"] not in {"queued", "running"} or time.monotonic() - started >= wait:
+                return report
+            time.sleep(0.25)
     if args.command == "overview":
         return service.overview(section=args.section, cursor=args.cursor, limit=args.limit,
                                 expected_version=args.expected_version)

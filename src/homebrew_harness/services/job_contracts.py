@@ -25,6 +25,9 @@ HANDLERS = {
     "supervisor": JobHandler(
         "supervisor", supervisor.INSTRUCTION, (), supervisor.validate, supervisor.apply, code=False,
     ),
+    supervisor.DRY_RUN: JobHandler(
+        "supervisor", supervisor.INSTRUCTION, (), supervisor.validate, supervisor.finish_preview, code=False,
+    ),
     "recovery_plan": JobHandler(
         "work",
         "Propose an evidence-based recovery plan for this same paused Work. This is read-only planning, not execution or authority. "
@@ -191,7 +194,7 @@ class JobContract:
             value = {k: v for k, v in self.job["input"].items() if k != "projection"}
             return {**value, "projection_available": True,
                     "code_evidence_available": self.code_available}
-        if self.kind in {"integration_assessment", "supervisor"}:
+        if self.kind == "integration_assessment" or self.kind in supervisor.KINDS:
             return copy.deepcopy(self.job["input"])
         return self.store.get(self.handler.section, self.job["target"])
 
@@ -199,7 +202,7 @@ class JobContract:
         return work_context(self.store, work)
 
     def input(self, primary=None):
-        if self.kind == "supervisor":
+        if self.kind in supervisor.KINDS:
             return supervisor.preview(self.job["input"])
         if self.kind == "integration_assessment":
             return self.primary()
@@ -287,7 +290,7 @@ class JobContract:
         return self.handler.apply(self.store, conn, self.job, result)
 
     def policy(self):
-        if self.kind == "supervisor":
+        if self.kind in supervisor.KINDS:
             return {k: self.store.policy[k] for k in ("objectives", "non_goals")}
         value = (
             dict(self.store.policy)
@@ -335,7 +338,7 @@ class JobContract:
 
     def instruction(self, loader):
         job_input = self.job.get("input") or {}
-        if self.kind == "supervisor" and job_input.get("coordination"):
+        if self.kind in supervisor.KINDS and job_input.get("coordination"):
             from .supervisor_coordination import INSTRUCTION
             return COMMON + INSTRUCTION
         skills = [loader.skills[n] for n in self.handler.skills if n in loader.skills]
@@ -365,7 +368,7 @@ class JobContract:
         )
 
     def authorize(self, kind, identity):
-        if self.kind == "supervisor":
+        if self.kind in supervisor.KINDS:
             if kind == "overview" and identity in supervisor.SECTIONS:
                 return
             raise ValueError("Supervisor may read only the frozen overview sections.")
@@ -710,7 +713,7 @@ class JobContract:
         return roots
 
     def override(self, kind, identity):
-        if self.kind == "supervisor" and kind == "overview":
+        if self.kind in supervisor.KINDS and kind == "overview":
             return supervisor.read(self.job["input"], identity)
         if kind == "policy":
             return self.policy()

@@ -479,6 +479,10 @@ class Maintenance:
             meta = self.runtime.store.guard(conn, self.runtime.header)
             if meta["state"] in {"stopped", "stopping"}:
                 raise ValueError("Service is stopping.")
+            if method == "supervisor_dry_run":
+                from .supervisor import enqueue_preview
+
+                return enqueue_preview(self.runtime, conn, request_id)
             if method == "conversation_submit":
                 return self.store.message(conn, payload, request_id)
             if method == "service_decide":
@@ -513,15 +517,12 @@ class Maintenance:
                 job = self.store.job_get(payload["id"])
                 if job["state"] != "failed":
                     raise ValueError("Only a failed reasoning job can be retried.")
+                attempts = 1 if job["kind"] == "supervisor_dry_run" else self.store.policy["job_attempts"]
                 job.update(
                     state="queued",
                     next_attempt=0,
                     retry_generation=job.get("retry_generation", 0) + 1,
-                    attempt_limit=(
-                        None
-                        if self.store.policy["job_attempts"] is None
-                        else job["attempts"] + self.store.policy["job_attempts"]
-                    ),
+                    attempt_limit=None if attempts is None else job["attempts"] + attempts,
                     retry_history=[
                         *job.get("retry_history", []),
                         {
@@ -639,6 +640,10 @@ class Maintenance:
         )
 
     def query(self, method, payload):
+        if method == "supervisor_preview":
+            from .supervisor import preview_status
+
+            return preview_status(self.store, payload["id"])
         if method == "work_record_read":
             from .work_records import read
             return read(self.runtime, payload["id"], payload.get("kind", "index"),

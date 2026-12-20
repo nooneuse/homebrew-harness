@@ -304,6 +304,14 @@ class ServiceControls:
         """Inspect the last committed shift and current Supervisor job."""
         return self.query("supervisor_status")
 
+    def supervisor_dry_run(self, *, request_id=None):
+        """Request one model preview with no authority to settle a live shift."""
+        return self.command("supervisor_dry_run", {}, request_id)
+
+    def supervisor_preview(self, job_id):
+        """Read the status, proposals and frozen evidence of a dry run."""
+        return self.query("supervisor_preview", {"id": job_id})
+
     def overview(self, *, section="all", cursor=0, limit=20, expected_version=None):
         """Read current repository facts, optionally pinned to a previously seen version."""
         return self.query("overview", {

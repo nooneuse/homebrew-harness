@@ -136,6 +136,28 @@ Dispatching a diagnosis or plan, claiming the plan, or advancing a Work revision
 
 Use `homebrew-harness service overview SERVICE_ID --section work` to inspect active directives. Deferred work shows `waiting_on=supervisor`. Use `homebrew-harness service supervisor SERVICE_ID` or `service.supervisor_status()` for the latest action receipts and `last_brief`. An `applied` receipt for diagnosis or planning confirms dispatch. Follow its operation or job ID for the outcome. A `stale` receipt means the action did not apply. The brief is a historical summary. Recheck the inbox before deciding. No action sends a message, publishes a change, grants permission or answers a question.
 
+## Supervisor dry run
+
+To see what the Supervisor would propose before enabling it, use a running `repository_maintenance` service. Both Supervisor switches can stay off. Starting a preview requires control access and uses the configured Supervisor model or its maintenance fallback. It consumes model tokens and a slot in the ordinary reasoning queue. Each new request explicitly asks for a preview, even during a quiet period.
+
+```sh
+homebrew-harness service supervisor SERVICE_ID --dry-run --request-id trial-1
+homebrew-harness service supervisor SERVICE_ID --preview JOB_ID
+```
+
+The first command waits up to 30 seconds by default. Use `--wait 0` to return immediately. A pending response includes the `job_id` to pass to the second command. Reading a preview or replaying the same request ID costs no additional model calls. Use a new request ID to sample again. One attempt can include multiple model turns and checkpointed yields. A failed preview waits for an explicit retry.
+
+```python
+receipt = service.supervisor_dry_run(request_id="trial-1")
+report = service.supervisor_preview(receipt["job_id"])
+```
+
+On completion, inspect `result.actions`, their reasons or brief, and the frozen `evidence` and `events` excerpts. A `would_apply` action passed the coordination checks at preview settlement. A `stale` action failed revalidation, for example after a grant changed. Neither status grants future authority. The full job, including the frozen input and candidate, is available through paginated `service.record("jobs", job_id, offset=..., limit=...)` or `service record SERVICE_ID jobs JOB_ID`. Large responses may omit excerpts or the result to fit the control frame.
+
+Preview jobs, checkpoints and usage are recorded separately from live shifts. They never apply actions, send notifications, consume events or receipts, change live memory, or schedule the proposed `next_check_at`. The rest of the service, including any enabled live Supervisor, continues independently.
+
+Run `python -m unittest tests.services.test_supervisor_dry_run` for the local replay suite. Git checks the merge outcomes. Scripted model responses exercise the service boundary without contacting a hosted model or repository.
+
 ## Health and operation records
 
 ```sh

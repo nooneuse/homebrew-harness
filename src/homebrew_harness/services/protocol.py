@@ -8,6 +8,7 @@ VERSION = 1
 MAX_FRAME = 256 * 1024
 SERVICE_ID = re.compile(r"svc_[0-9a-f]{32}\Z")
 MAINTENANCE_QUERIES = {
+    "supervisor_preview": {"id"},
     "work_record_read": {"id", "kind", "identity", "offset", "limit", "expected_version"},
     "work_sources": {"id"},
     "work_source_read": {
@@ -95,6 +96,7 @@ QUERY_METHODS = {
     "receipt": {"request_id"},
 }
 MAINTENANCE_COMMANDS = {
+    "supervisor_dry_run": set(),
     "work_continue": {"id", "revision", "action", "execution"},
     "work_apply_recovery": {"id", "revision", "job_id", "execution", "start"},
     "work_observe_target": {"id", "execution"},

@@ -139,6 +139,7 @@ class ServiceModels:
         alias = {
             "audit": spec.operations.get("audit_model"),
             "supervisor": spec.operations.get("supervisor_model"),
+            "supervisor_dry_run": spec.operations.get("supervisor_model"),
             "review": (spec.delivery or {}).get("review_model"),
             "publication": (spec.delivery or {}).get("review_model"),
         }.get(job["kind"])

@@ -164,20 +164,17 @@ def validate(data, actions, *, submitting):
     return result
 
 
-def _execute(runtime, conn, action, job, index, targets):
+def _prepare(runtime, conn, action, job, targets):
+    """Read the last checks and inputs for one action. No writes on this path."""
     store = runtime.maintenance.store
     kind = action["kind"]
-    identity = f'{job["id"]}:{index}'
     if kind == "brief":
-        return {"refs": [targets[k]["ref"] for k in _keys(action)], "summary": action["summary"]}
+        return {"refs": [targets[k]["ref"] for k in _keys(action)]}
     if kind == "diagnose":
         row = store.get("incidents", action["incident_id"], conn)
         if row["state"] != "open" or row.get("diagnosis_operation_id") or row.get("assessment") or row.get("error"):
             return None
-        # The in-transaction target comparison also checks pending manual diagnoses.
-        operation = incidents._diagnosis(runtime.operations, conn, row)
-        store.put(conn, "incidents", dict(row, diagnosis_operation_id=operation))
-        return {"operation_id": operation}
+        return {"incident": row}
 
     work = store.get("work", action["work_id"], conn)
     if kind == "plan_recovery":
@@ -187,42 +184,80 @@ def _execute(runtime, conn, action, job, index, targets):
             return None
         if work.get("run_id") and not (native or {}).get("cleanup_complete"):
             return None
-        receipt = store.request_recovery(conn, {"id": work["id"], "revision": work["revision"],
-                                                "text": action["reason"], "execute": False}, identity, native,
-                                         supervisor_job_id=job["id"])
-        return {"job_id": receipt["job_id"], "execution_authorized": False}
+        return {"work": work, "native": native}
     existing = directive(runtime, conn, work)
     if kind == "release":
         if not existing or existing["id"] != action["directive_id"]:
             return None
+    elif (existing or not eligible(store, work) or action["expires_at"] <= time.time()
+          or action["expires_at"] > job["input"]["observed_at"] + runtime.spec.operations["supervisor_max_delay_seconds"]):
+        return None
+    return {"work": work}
+
+
+def _checked(store, conn, job, actions, *, dry_run):
+    from .overview import _snapshot
+    from .supervisor import _facts
+
+    runtime = store.service_runtime
+    before = _targets(job["input"]["facts"])
+    current = {}
+    if runtime is not None and (dry_run or enabled(runtime)):
+        header, groups, _ = _snapshot(runtime, conn, include_history=False, dry_run=dry_run)
+        if header["state"] == "running" and header["operations_phase"] == "active":
+            current = _targets(_facts(groups))
+    for action in actions:
+        prepared = None
+        if all(current.get(key) == before[key] for key in _keys(action)):
+            prepared = _prepare(runtime, conn, action, job, current)
+        yield action, prepared
+
+
+def preview(store, conn, job, actions):
+    proposals = []
+    for action, prepared in _checked(store, conn, job, actions, dry_run=True):
+        item = dict(action, state="would_apply" if prepared is not None else "stale")
+        if prepared and action["kind"] == "brief":
+            item["refs"] = prepared["refs"]
+        proposals.append(item)
+    return proposals
+
+
+def _execute(runtime, conn, action, job, index, prepared):
+    store = runtime.maintenance.store
+    kind = action["kind"]
+    identity = f'{job["id"]}:{index}'
+    if kind == "brief":
+        return prepared
+    if kind == "diagnose":
+        row = prepared["incident"]
+        operation = incidents._diagnosis(runtime.operations, conn, row)
+        store.put(conn, "incidents", dict(row, diagnosis_operation_id=operation))
+        return {"operation_id": operation}
+
+    work = prepared["work"]
+    if kind == "plan_recovery":
+        receipt = store.request_recovery(conn, {"id": work["id"], "revision": work["revision"],
+                                                "text": action["reason"], "execute": False}, identity,
+                                         prepared["native"], supervisor_job_id=job["id"])
+        return {"job_id": receipt["job_id"], "execution_authorized": False}
+    if kind == "release":
         conn.execute("DELETE FROM records WHERE section=? AND key=? AND owner=?",
                      (_SECTION, work["id"], "service:" + store.id))
-        return {"directive_id": existing["id"]}
-    if (existing or not eligible(store, work) or action["expires_at"] <= time.time()
-            or action["expires_at"] > job["input"]["observed_at"] + runtime.spec.operations["supervisor_max_delay_seconds"]):
-        return None
+        return {"directive_id": action["directive_id"]}
     store.db._put(conn, _SECTION, work["id"], dict(action, id=identity, job_id=job["id"],
                   source="supervisor", service_id=store.id, checkpoint="service:" + store.id, basis=_basis(work)))
     return {"directive_id": identity}
 
 
 def apply(store, conn, job, actions):
-    from .overview import _snapshot
-
-    runtime = store.service_runtime
-    before = _targets(job["input"]["facts"])
-    current = {}
-    if runtime is not None and enabled(runtime):
-        header, groups, _ = _snapshot(runtime, conn, include_history=False)
-        if header["state"] == "running" and header["operations_phase"] == "active":
-            from .supervisor import _facts
-            current = _targets(_facts(groups))
+    if job["kind"] != "supervisor":
+        raise ValueError("Only a live Supervisor shift may dispatch actions.")
     receipts = []
-    for index, action in enumerate(actions):
+    for index, (action, prepared) in enumerate(_checked(store, conn, job, actions, dry_run=False)):
         receipt = dict(action, source_job_id=job["id"], observed_at=job["input"]["observed_at"], state="stale")
-        if all(current.get(key) == before[key] for key in _keys(action)):
-            outcome = _execute(runtime, conn, action, job, index, current)
-            if outcome is not None:
-                receipt.update(outcome, state="applied")
+        if prepared is not None:
+            outcome = _execute(store.service_runtime, conn, action, job, index, prepared)
+            receipt.update(outcome, state="applied")
         receipts.append(receipt)
     return receipts
